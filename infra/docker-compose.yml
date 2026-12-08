@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: haulowl-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-haulowl}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-haulowl}
+      POSTGRES_DB: ${POSTGRES_DB:-haulowl}
+    ports:
+      - "5432:5432"
+    volumes:
+      - haulowl_pgdata:/var/lib/postgresql/data
+      - ../src/haulowl/infra/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U haulowl -d haulowl"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: haulowl-timescale
+    environment:
+      POSTGRES_USER: ${TIMESCALE_USER:-haulowl}
+      POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:-haulowl}
+      POSTGRES_DB: ${TIMESCALE_DB:-haulowl_telemetry}
+    ports:
+      - "5433:5432"
+    volumes:
+      - haulowl_tsdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U haulowl -d haulowl_telemetry"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: haulowl-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - haulowl_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  haulowl_pgdata:
+  haulowl_tsdata:
+  haulowl_redisdata:
