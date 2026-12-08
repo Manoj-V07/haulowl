@@ -1,0 +1,333 @@
+"""Incident and profile persistence store with (vehicle_id, incident_domain) correlation."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional, Protocol
+
+from haulowl.schemas.incident import IncidentDomain, IncidentRecord, IncidentStatus
+from haulowl.schemas.profile import VehicleShipmentProfile
+
+
+class IncidentStore(Protocol):
+    """Storage protocol for vehicle profiles and domain-correlated incidents."""
+
+    def save_profile(self, profile: VehicleShipmentProfile) -> None: ...
+    def get_profile(self, vehicle_id: str) -> Optional[VehicleShipmentProfile]: ...
+    def open_or_correlate_incident(
+        self,
+        *,
+        vehicle_id: str,
+        incident_domain: IncidentDomain,
+        summary: str,
+        latitude: float,
+        longitude: float,
+        timestamp: datetime,
+        driver_report: Optional[str] = None,
+        fault_codes: Optional[list[str]] = None,
+        payload_patch: Optional[dict[str, Any]] = None,
+    ) -> tuple[IncidentRecord, bool]: ...
+    def get_incident(self, incident_id: str) -> Optional[IncidentRecord]: ...
+    def list_open_incidents(
+        self, vehicle_id: Optional[str] = None
+    ) -> list[IncidentRecord]: ...
+    def close_incident(
+        self, incident_id: str, closed_at: Optional[datetime] = None
+    ) -> IncidentRecord: ...
+
+
+class SQLiteIncidentStore:
+    """Transactional SQLite incident store enforcing composite open-incident uniqueness."""
+
+    def __init__(self, db_path: str | Path = ":memory:") -> None:
+        self._db_path = str(db_path)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+
+                CREATE TABLE IF NOT EXISTS vehicle_profiles (
+                    profile_id TEXT PRIMARY KEY,
+                    vehicle_id TEXT NOT NULL UNIQUE,
+                    profile_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS incidents (
+                    incident_id TEXT PRIMARY KEY,
+                    vehicle_id TEXT NOT NULL,
+                    incident_domain TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    latitude REAL NOT NULL,
+                    longitude REAL NOT NULL,
+                    driver_reports_json TEXT NOT NULL,
+                    fault_codes_json TEXT NOT NULL,
+                    latest_payload_json TEXT NOT NULL,
+                    opened_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    closed_at TEXT
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_open_incident_vehicle_domain
+                    ON incidents (vehicle_id, incident_domain)
+                    WHERE status <> 'CLOSED';
+                """
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        with self._lock:
+            self._conn.close()
+
+    def save_profile(self, profile: VehicleShipmentProfile) -> None:
+        """Persist or replace the active profile for a vehicle."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO vehicle_profiles (profile_id, vehicle_id, profile_json, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(vehicle_id) DO UPDATE SET
+                    profile_id = excluded.profile_id,
+                    profile_json = excluded.profile_json
+                """,
+                (
+                    profile.profile_id,
+                    profile.vehicle_id,
+                    profile.model_dump_json(),
+                    now_iso,
+                ),
+            )
+            self._conn.commit()
+
+    def get_profile(self, vehicle_id: str) -> Optional[VehicleShipmentProfile]:
+        """Fetch the active profile for a vehicle."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT profile_json FROM vehicle_profiles WHERE vehicle_id = ?",
+                (vehicle_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return VehicleShipmentProfile.model_validate_json(row["profile_json"])
+
+    def open_or_correlate_incident(
+        self,
+        *,
+        vehicle_id: str,
+        incident_domain: IncidentDomain,
+        summary: str,
+        latitude: float,
+        longitude: float,
+        timestamp: datetime,
+        driver_report: Optional[str] = None,
+        fault_codes: Optional[list[str]] = None,
+        payload_patch: Optional[dict[str, Any]] = None,
+    ) -> tuple[IncidentRecord, bool]:
+        """Open a new incident or correlate onto an open one in the same (vehicle_id, domain).
+
+        Returns (IncidentRecord, created_new).
+        """
+        ts_iso = timestamp.isoformat()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    """
+                    SELECT * FROM incidents
+                    WHERE vehicle_id = ? AND incident_domain = ? AND status <> 'CLOSED'
+                    """,
+                    (vehicle_id, incident_domain.value),
+                ).fetchone()
+
+                if existing is None:
+                    incident_id = f"INC-{uuid.uuid4().hex[:10].upper()}"
+                    reports = [driver_report] if driver_report else []
+                    codes = list(dict.fromkeys(fault_codes or []))
+                    payload = dict(payload_patch or {})
+                    self._conn.execute(
+                        """
+                        INSERT INTO incidents (
+                            incident_id, vehicle_id, incident_domain, status, summary,
+                            latitude, longitude, driver_reports_json, fault_codes_json,
+                            latest_payload_json, opened_at, updated_at, closed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        """,
+                        (
+                            incident_id,
+                            vehicle_id,
+                            incident_domain.value,
+                            IncidentStatus.OPEN.value,
+                            summary,
+                            latitude,
+                            longitude,
+                            json.dumps(reports),
+                            json.dumps(codes),
+                            json.dumps(payload),
+                            ts_iso,
+                            ts_iso,
+                        ),
+                    )
+                    self._conn.commit()
+                    return (
+                        IncidentRecord(
+                            incident_id=incident_id,
+                            vehicle_id=vehicle_id,
+                            incident_domain=incident_domain,
+                            status=IncidentStatus.OPEN,
+                            summary=summary,
+                            latitude=latitude,
+                            longitude=longitude,
+                            driver_reports=reports,
+                            fault_codes=codes,
+                            latest_payload=payload,
+                            opened_at=timestamp,
+                            updated_at=timestamp,
+                            closed_at=None,
+                        ),
+                        True,
+                    )
+
+                reports = json.loads(existing["driver_reports_json"])
+                if driver_report and driver_report not in reports:
+                    reports.append(driver_report)
+
+                codes = json.loads(existing["fault_codes_json"])
+                for code in fault_codes or []:
+                    if code not in codes:
+                        codes.append(code)
+
+                payload = json.loads(existing["latest_payload_json"])
+                if payload_patch:
+                    payload.update(payload_patch)
+
+                merged_summary = summary or existing["summary"]
+                self._conn.execute(
+                    """
+                    UPDATE incidents
+                    SET summary = ?,
+                        latitude = ?,
+                        longitude = ?,
+                        driver_reports_json = ?,
+                        fault_codes_json = ?,
+                        latest_payload_json = ?,
+                        updated_at = ?
+                    WHERE incident_id = ?
+                    """,
+                    (
+                        merged_summary,
+                        latitude,
+                        longitude,
+                        json.dumps(reports),
+                        json.dumps(codes),
+                        json.dumps(payload),
+                        ts_iso,
+                        existing["incident_id"],
+                    ),
+                )
+                self._conn.commit()
+                return (
+                    IncidentRecord(
+                        incident_id=existing["incident_id"],
+                        vehicle_id=vehicle_id,
+                        incident_domain=incident_domain,
+                        status=IncidentStatus(existing["status"]),
+                        summary=merged_summary,
+                        latitude=latitude,
+                        longitude=longitude,
+                        driver_reports=reports,
+                        fault_codes=codes,
+                        latest_payload=payload,
+                        opened_at=datetime.fromisoformat(existing["opened_at"]),
+                        updated_at=timestamp,
+                        closed_at=None,
+                    ),
+                    False,
+                )
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def get_incident(self, incident_id: str) -> Optional[IncidentRecord]:
+        """Retrieve a single incident by ID."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM incidents WHERE incident_id = ?",
+                (incident_id,),
+            ).fetchone()
+        return self._row_to_record(row) if row is not None else None
+
+    def list_open_incidents(
+        self, vehicle_id: Optional[str] = None
+    ) -> list[IncidentRecord]:
+        """List all non-closed incidents, optionally filtered by vehicle."""
+        with self._lock:
+            if vehicle_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM incidents WHERE status <> 'CLOSED' AND vehicle_id = ? ORDER BY opened_at ASC",
+                    (vehicle_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM incidents WHERE status <> 'CLOSED' ORDER BY opened_at ASC"
+                ).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def close_incident(
+        self, incident_id: str, closed_at: Optional[datetime] = None
+    ) -> IncidentRecord:
+        """Mark an incident CLOSED and return the updated record."""
+        close_dt = closed_at or datetime.now(timezone.utc)
+        close_iso = close_dt.isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE incidents
+                SET status = 'CLOSED', closed_at = ?, updated_at = ?
+                WHERE incident_id = ?
+                """,
+                (close_iso, close_iso, incident_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Unknown incident_id: {incident_id}")
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)
+            ).fetchone()
+        assert row is not None
+        return self._row_to_record(row)
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> IncidentRecord:
+        return IncidentRecord(
+            incident_id=row["incident_id"],
+            vehicle_id=row["vehicle_id"],
+            incident_domain=IncidentDomain(row["incident_domain"]),
+            status=IncidentStatus(row["status"]),
+            summary=row["summary"],
+            latitude=row["latitude"],
+            longitude=row["longitude"],
+            driver_reports=json.loads(row["driver_reports_json"]),
+            fault_codes=json.loads(row["fault_codes_json"]),
+            latest_payload=json.loads(row["latest_payload_json"]),
+            opened_at=datetime.fromisoformat(row["opened_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+            closed_at=(
+                datetime.fromisoformat(row["closed_at"])
+                if row["closed_at"] is not None
+                else None
+            ),
+        )
