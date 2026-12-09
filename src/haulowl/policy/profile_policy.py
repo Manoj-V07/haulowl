@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from haulowl.schemas.profile import (
-    BodyType,
     CargoCategory,
     ChargerConnector,
     Powertrain,
@@ -48,14 +47,8 @@ class ProfilePolicy:
         else:
             optional.append("fuel_level_liters")
 
-        thermal_cargo = profile.cargo.category in {
-            CargoCategory.FROZEN_FOOD,
-            CargoCategory.CHILLED_FOOD,
-            CargoCategory.PHARMA,
-        }
         requires_cargo_ttb = (
-            profile.body_type == BodyType.REEFER
-            or (thermal_cargo and profile.cargo.max_temp_c is not None)
+            profile.cargo.min_temp_c is not None or profile.cargo.max_temp_c is not None
         )
         if requires_cargo_ttb:
             if profile.has_cargo_sensors:

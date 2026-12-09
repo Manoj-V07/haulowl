@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class BodyType(str, Enum):
@@ -56,11 +56,13 @@ class ChargerConnector(str, Enum):
 class CargoSpec(BaseModel):
     """Shipment cargo requirements and optional threshold limits."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     category: CargoCategory = CargoCategory.GENERAL_DRY
     description: str = Field(default="General freight", min_length=1)
     payload_weight_kg: float = Field(gt=0)
-    min_temp_c: Optional[float] = None
-    max_temp_c: Optional[float] = None
+    min_temp_c: Optional[float] = Field(default=None, ge=-273.15)
+    max_temp_c: Optional[float] = Field(default=None, ge=-273.15)
     max_exposure_minutes: Optional[int] = Field(default=None, gt=0)
     high_value_theft_sensitive: bool = False
     hazmat_class: Optional[str] = None
@@ -89,6 +91,8 @@ class DimensionsWeight(BaseModel):
 
 class SafetyReserveConfig(BaseModel):
     """Energy safety buffer required before reaching fuel or charging stations."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     min_fuel_reserve_liters: Optional[float] = Field(default=None, ge=0)
     min_soc_reserve_pct: Optional[float] = Field(default=None, ge=0, le=50.0)

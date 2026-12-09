@@ -59,6 +59,9 @@ Establish the shared data contracts, multi-profile configuration layer, database
 
 ## Phase 1: Loop A Detection & Urgency Scoring (Agents 1 & 2)
 
+See [Phase 1 setup and verification](phase1.md) for the shipped API, policy settings,
+replay commands and external service verification.
+
 ### 1. Objective & Scope
 Build the real-time **Vehicle Monitoring Agent (Agent 1)** and **Risk Assessment Agent (Agent 2)** so incoming telemetry and multilingual driver reports open deduplicated incident dossiers and continuously compute profile-specific urgency scores.
 
@@ -117,6 +120,8 @@ Build the real-time **Vehicle Monitoring Agent (Agent 1)** and **Risk Assessment
 
 ## Phase 2: Loop A Discovery, Optimization & Closed-Loop Rescue (Agents 3, 4 & 5)
 
+See [Phase 2 setup and verification](phase2.md) for registry setup, dispatcher and gateway contracts, and acceptance tests.
+
 ### 1. Objective & Scope
 Complete the end-to-end breakdown recovery pipeline: **Resource Discovery (Agent 3)**, **Alternative Logistics (Agent 4)**, **Dispatcher HITL Approval**, and **Rescue Coordination (Agent 5)** with atomic reservations, cancellation replanning, and workflow-accurate closure.
 
@@ -171,6 +176,8 @@ Agent 2 (RiskAssessment) ──► Agent 3 (PostGIS + Truck ETA + Hard Compatibi
 
 ## Phase 3: Loop B Driver Co-Pilot — Fuel, Charging & Stop Optimization (Agents 6 & 7)
 
+See the [Phase 3 implementation guide](phase3.md) for trip inputs, corridor data, speech, and the confirmed-waypoints contract.
+
 ### 1. Objective & Scope
 Build the conversational, multilingual driver stop-planning workflow (**Fuel & Charging Agent** + **Food & Rest Agent**) supporting Tamil/English voice requests, powertrain-specific energy reachability, review-pattern analysis, and split-stop decoupling when fuel/charge is low.
 
@@ -210,6 +217,8 @@ Build the conversational, multilingual driver stop-planning workflow (**Fuel & C
 
 ## Phase 4: Loop B Navigation, Safety Intelligence & Cross-Loop Bridge (Agents 8 & 9)
 
+See the [Phase 4 implementation guide](phase4.md) for GPS, routing, safety feeds, driver confirmation, and fleet escalation.
+
 ### 1. Objective & Scope
 Build **Route Guidance (Agent 8)**, **Route Safety Alert (Agent 9)**, driver confirmation gates, and the **Loop B → Loop A escalation hook** so navigation delays or severe energy/safety threats feed back into fleet risk assessment.
 
@@ -245,6 +254,8 @@ Build **Route Guidance (Agent 8)**, **Route Safety Alert (Agent 9)**, driver con
 ---
 
 ## Phase 5: End-to-End Integration, Chaos Testing & Production Hardening
+
+See the [Phase 5 verification guide](phase5.md) for the fleet runner, fault-injection suite, edge client, and observability stack.
 
 ### 1. Objective & Scope
 Validate the complete 9-agent system under realistic multi-truck corridor loads, network dead zones, concurrent failures, and strict safety/guardrail constraints before pilot deployment.

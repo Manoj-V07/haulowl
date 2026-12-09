@@ -67,8 +67,8 @@ class IncidentRecord(BaseModel):
     incident_domain: IncidentDomain
     status: IncidentStatus = IncidentStatus.OPEN
     summary: str = Field(min_length=1)
-    latitude: float = Field(ge=-90.0, le=90.0)
-    longitude: float = Field(ge=-180.0, le=180.0)
+    latitude: float | None = Field(ge=-90.0, le=90.0)
+    longitude: float | None = Field(ge=-180.0, le=180.0)
     driver_reports: list[str] = Field(default_factory=list)
     fault_codes: list[str] = Field(default_factory=list)
     latest_payload: dict[str, Any] = Field(default_factory=dict)
@@ -90,6 +90,7 @@ class RiskAssessment(BaseModel):
     deadline_slack_min: Optional[float] = None
     reserve_margin_km: Optional[float] = None
     assessed_at: datetime
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class CandidateResource(BaseModel):
@@ -148,6 +149,8 @@ class ClosureMilestones(BaseModel):
     trip_resumed_confirmed: bool = False
     cargo_handed_over_or_delivered: bool = False
     disabled_vehicle_recovered: bool = False
+    tow_pickup_confirmed: bool = False
+    load_handoff_confirmed: bool = False
 
 
 class ExecutionSaga(BaseModel):
@@ -171,7 +174,7 @@ class ExecutionSaga(BaseModel):
         }:
             return m.repair_or_charge_completed and m.trip_resumed_confirmed
         if self.workflow_type == RecoveryWorkflowType.TOW_ONLY:
-            return m.disabled_vehicle_recovered
+            return m.tow_pickup_confirmed and m.disabled_vehicle_recovered and m.load_handoff_confirmed
         if self.workflow_type == RecoveryWorkflowType.TOW_AND_TRANSFER:
             return m.cargo_handed_over_or_delivered and m.disabled_vehicle_recovered
         return False

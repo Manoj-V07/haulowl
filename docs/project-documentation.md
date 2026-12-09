@@ -95,6 +95,9 @@ flowchart TB
 
 ### Agent 1: Vehicle Monitoring Agent
 
+The [Phase 1 implementation guide](phase1.md) lists the normalized sensor fields,
+ingestion endpoints and driver report fallback used by the current runtime.
+
 > **Scope:** Supports the configured truck profiles (v1: diesel dry van, diesel reefer, BEV; extensible to future truck classes). Cargo telemetry is monitored when present on the profile, powertrain monitors adapt to diesel vs. EV, and breakdown cases can always be opened from driver reports + GPS alone.
 
 #### Inputs Required
@@ -134,6 +137,9 @@ flowchart TB
 
 ### Agent 2: Risk Assessment Agent
 
+Phase 1 emits the `RiskAssessment` schema inside the Phase 0 `RiskUpdated` envelope.
+Its included scorers and evidence fields are documented in the [Phase 1 implementation guide](phase1.md).
+
 > **Scope:** Supports multiple commercial truck classes through profile-driven risk models—evaluating **delivery SLA & roadside urgency** (any breakdown), **charger reachability & stranding risk** (BEV), and **cargo limit breach urgency** (temperature-controlled or other threshold-configured cargo).
 
 #### Inputs Required
@@ -171,6 +177,8 @@ flowchart TB
 ---
 
 ### Agent 3: Resource Discovery Agent
+
+See the [Phase 2 implementation guide](phase2.md) for the included PostGIS registry, routing fixture, and dispatcher recovery workflow.
 
 #### Inputs Required
 - **Incident Location & Urgency (from Agents 1 & 2):** GPS coordinates, safe time window (TTB).
@@ -274,6 +282,8 @@ flowchart TB
 
 ### Agent 6: Fuel & Charging Agent
 
+The [Phase 3 implementation guide](phase3.md) describes the shared charger lookup, route and telemetry inputs, and Agent 7 confirmation flow.
+
 #### Inputs Required
 - **Vehicle Telemetry:** Current fuel level / battery State of Charge (SoC), real-time consumption rate, estimated remaining range (km).
 - **Vehicle & Shipment Profile:** Powertrain type (diesel, BEV, CNG/LNG), fuel/charger connector specs (e.g., high-flow diesel nozzle vs. CCS2/MCS high-kW truck charger), truck height/length/turning clearance.
@@ -333,6 +343,8 @@ flowchart TB
 ---
 
 ### Agent 8: Route Guidance Agent
+
+The [Phase 4 implementation guide](phase4.md) describes the navigation runtime, safety feed, and driver and dispatcher interfaces.
 
 #### Inputs Required
 - **High-Frequency GPS & Heading Stream:** Latitude, longitude, bearing/direction, road speed.

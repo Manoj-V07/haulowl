@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-haulowl}
       POSTGRES_DB: ${POSTGRES_DB:-haulowl}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - haulowl_pgdata:/var/lib/postgresql/data
       - ../src/haulowl/infra/migrations:/docker-entrypoint-initdb.d:ro
@@ -25,9 +25,10 @@ services:
       POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:-haulowl}
       POSTGRES_DB: ${TIMESCALE_DB:-haulowl_telemetry}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - haulowl_tsdata:/var/lib/postgresql/data
+      - ./timescale:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U haulowl -d haulowl_telemetry"]
       interval: 5s
@@ -38,7 +39,7 @@ services:
     image: redis:7-alpine
     container_name: haulowl-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - haulowl_redisdata:/data

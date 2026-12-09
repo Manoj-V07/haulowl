@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "haulowl"
 version = "0.1.0"
-description = "HaulOwl multi-agent commercial truck logistics and driver co-pilot platform (Phase 0 backbone)"
+description = "HaulOwl commercial truck monitoring and risk assessment"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,10 +16,32 @@ dependencies = [
 dev = [
     "pytest>=8.2,<9.0",
     "pytest-asyncio>=0.23,<1.0",
+    "httpx>=0.27,<1.0",
+]
+phase1 = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+    "langgraph>=1.0,<2.0",
+    "scipy>=1.14,<2.0",
+]
+mqtt = ["aiomqtt>=2.3,<3.0"]
+phase2 = [
+    "ortools>=9.12,<10.0",
+    "langgraph-checkpoint-sqlite>=2.0,<4.0",
+    "httpx>=0.27,<1.0",
+]
+speech = [
+    "faster-whisper>=1.1,<2.0",
+    # faster-whisper 1.x passes the metadata_errors argument removed in PyAV 19.
+    "av>=11,<19",
 ]
 postgres = [
     "psycopg[binary]>=3.1,<4.0",
     "redis>=5.0,<6.0",
+]
+phase5 = [
+    "opentelemetry-sdk>=1.35,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.35,<2",
 ]
 
 [tool.hatch.build.targets.wheel]

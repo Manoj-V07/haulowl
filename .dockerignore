@@ -1,0 +1,14 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!src/**
+!tests/
+!tests/**
+!infra/
+!infra/Dockerfile.phase5
+!infra/timescale/
+!infra/timescale/**
+**/__pycache__/
+**/*.pyc

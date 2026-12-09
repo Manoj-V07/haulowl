@@ -1,0 +1,16 @@
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:0.9.18 /uv /bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 haulowl && useradd --uid 10001 --gid 10001 --create-home haulowl
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+COPY src src
+COPY tests tests
+COPY infra/timescale infra/timescale
+RUN uv sync --locked --extra phase1 --extra phase2 --extra phase5 --extra postgres \
+    --extra mqtt --extra speech --extra dev \
+    && mkdir /state && chown haulowl:haulowl /state
+ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
+USER haulowl
+CMD ["uvicorn", "haulowl.phase5.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

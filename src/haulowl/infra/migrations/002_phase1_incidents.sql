@@ -1,0 +1,5 @@
+ALTER TABLE incidents
+    ADD COLUMN IF NOT EXISTS driver_reports TEXT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS fault_codes TEXT[] NOT NULL DEFAULT '{}',
+    ALTER COLUMN latitude DROP NOT NULL,
+    ALTER COLUMN longitude DROP NOT NULL;

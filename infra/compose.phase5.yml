@@ -1,0 +1,111 @@
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.phase5
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        python -m haulowl.phase2.seed
+        python -m haulowl.phase3.seed
+        exec uvicorn haulowl.phase5.api:create_app --factory --host 0.0.0.0 --port 8000
+    environment:
+      HAULOWL_STORAGE_BACKEND: postgres
+      HAULOWL_POSTGRES_DSN: postgresql://haulowl:haulowl@postgres:5432/haulowl
+      HAULOWL_TIMESCALEDB_DSN: postgresql://haulowl:haulowl@timescaledb:5432/haulowl_telemetry
+      HAULOWL_NAVIGATION_REDIS_URL: redis://redis:6379/0
+      HAULOWL_MQTT_HOST: mosquitto
+      HAULOWL_FLEET_INGEST_TOKEN: ${HAULOWL_FLEET_INGEST_TOKEN:?Set a fleet ingress token}
+      HAULOWL_DISPATCHER_TOKEN: ${HAULOWL_DISPATCHER_TOKEN:?Set a dispatcher token}
+      HAULOWL_DRIVER_TOKENS: ${HAULOWL_DRIVER_TOKENS:-}
+      HAULOWL_PROVIDER_CALLBACK_TOKEN: ${HAULOWL_PROVIDER_CALLBACK_TOKEN:-}
+      HAULOWL_SAFETY_PROVIDER_TOKEN: ${HAULOWL_SAFETY_PROVIDER_TOKEN:-}
+      HAULOWL_WHISPER_MODEL: ${HAULOWL_WHISPER_MODEL:-}
+      HAULOWL_ESPEAK_EXECUTABLE: espeak-ng
+      HAULOWL_AUDIT_PATH: /state/audit.db
+      HAULOWL_RESCUE_CHECKPOINT_PATH: /state/rescue-checkpoints.db
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    depends_on:
+      postgres: {condition: service_healthy}
+      timescaledb: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mosquitto: {condition: service_started}
+      otel-collector: {condition: service_started}
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: [haulowl_app_state:/state]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=4).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  mosquitto:
+    image: eclipse-mosquitto:2.0
+    volumes: [./observability/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro]
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.123.0
+    command: ["--config=/etc/otel/collector.yml"]
+    volumes: [./observability/collector.yml:/etc/otel/collector.yml:ro]
+    depends_on: [tempo]
+
+  tempo:
+    image: grafana/tempo:2.7.2
+    command: ["-config.file=/etc/tempo.yml"]
+    volumes: [./observability/tempo.yml:/etc/tempo.yml:ro, haulowl_tempo:/tmp/tempo]
+
+  prometheus:
+    image: prom/prometheus:v3.3.1
+    volumes: [./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro, haulowl_prometheus:/prometheus]
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${HAULOWL_GRAFANA_PASSWORD:?Set a Grafana password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./observability/grafana:/etc/grafana/provisioning:ro
+      - ./observability/dashboards:/var/lib/grafana/dashboards:ro
+      - haulowl_grafana:/var/lib/grafana
+    depends_on: [prometheus, tempo]
+
+  fleet-simulation:
+    profiles: [verification]
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.phase5
+    command: ["python", "-m", "haulowl.phase5.scenarios", "--url", "http://app:8000"]
+    environment:
+      HAULOWL_FLEET_INGEST_TOKEN: ${HAULOWL_FLEET_INGEST_TOKEN:?Set a fleet ingress token}
+      HAULOWL_DISPATCHER_TOKEN: ${HAULOWL_DISPATCHER_TOKEN:?Set a dispatcher token}
+      HAULOWL_SCENARIO_DRIVER_TOKEN: ${HAULOWL_SCENARIO_DRIVER_TOKEN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    depends_on:
+      app: {condition: service_healthy}
+
+  regression:
+    profiles: [verification]
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.phase5
+    command: ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--basetemp=/tmp/haulowl-tests"]
+    environment:
+      HAULOWL_TEST_POSTGRES_DSN: postgresql://haulowl:haulowl@postgres:5432/haulowl
+      HAULOWL_TEST_POSTGIS_DSN: postgresql://haulowl:haulowl@postgres:5432/haulowl
+      HAULOWL_TEST_TIMESCALE_DSN: postgresql://haulowl:haulowl@timescaledb:5432/haulowl_telemetry
+      HAULOWL_TEST_REDIS_URL: redis://redis:6379/9
+      HAULOWL_TEST_MQTT_HOST: mosquitto
+      HAULOWL_TEST_ESPEAK_EXECUTABLE: /usr/bin/espeak-ng
+    depends_on:
+      postgres: {condition: service_healthy}
+      timescaledb: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mosquitto: {condition: service_started}
+
+volumes:
+  haulowl_app_state:
+  haulowl_tempo:
+  haulowl_prometheus:
+  haulowl_grafana:

@@ -14,6 +14,10 @@ from haulowl.schemas.incident import IncidentDomain, IncidentRecord, IncidentSta
 from haulowl.schemas.profile import VehicleShipmentProfile
 
 
+class ProfileOwnershipConflict(ValueError):
+    """A profile identifier is already registered for a different vehicle."""
+
+
 class IncidentStore(Protocol):
     """Storage protocol for vehicle profiles and domain-correlated incidents."""
 
@@ -25,8 +29,8 @@ class IncidentStore(Protocol):
         vehicle_id: str,
         incident_domain: IncidentDomain,
         summary: str,
-        latitude: float,
-        longitude: float,
+        latitude: float | None,
+        longitude: float | None,
         timestamp: datetime,
         driver_report: Optional[str] = None,
         fault_codes: Optional[list[str]] = None,
@@ -39,6 +43,7 @@ class IncidentStore(Protocol):
     def close_incident(
         self, incident_id: str, closed_at: Optional[datetime] = None
     ) -> IncidentRecord: ...
+    def set_recovery_status(self, incident_id: str, status: IncidentStatus) -> None: ...
 
 
 class SQLiteIncidentStore:
@@ -53,10 +58,24 @@ class SQLiteIncidentStore:
 
     def _init_schema(self) -> None:
         with self._lock:
+            location_is_required = any(
+                row["name"] == "latitude" and row["notnull"]
+                for row in self._conn.execute("PRAGMA table_info(incidents)")
+            )
             self._conn.executescript(
-                """
-                PRAGMA journal_mode=WAL;
-
+                "PRAGMA journal_mode=WAL;"
+            )
+            migration = (
+                "DROP INDEX IF EXISTS uq_open_incident_vehicle_domain;"
+                "ALTER TABLE incidents RENAME TO incidents_phase0;"
+                if location_is_required else ""
+            )
+            copy_existing = (
+                "INSERT INTO incidents SELECT * FROM incidents_phase0; DROP TABLE incidents_phase0;"
+                if location_is_required else ""
+            )
+            self._conn.executescript(
+                "BEGIN IMMEDIATE;" + migration + """
                 CREATE TABLE IF NOT EXISTS vehicle_profiles (
                     profile_id TEXT PRIMARY KEY,
                     vehicle_id TEXT NOT NULL UNIQUE,
@@ -70,8 +89,8 @@ class SQLiteIncidentStore:
                     incident_domain TEXT NOT NULL,
                     status TEXT NOT NULL,
                     summary TEXT NOT NULL,
-                    latitude REAL NOT NULL,
-                    longitude REAL NOT NULL,
+                    latitude REAL,
+                    longitude REAL,
                     driver_reports_json TEXT NOT NULL,
                     fault_codes_json TEXT NOT NULL,
                     latest_payload_json TEXT NOT NULL,
@@ -83,7 +102,7 @@ class SQLiteIncidentStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_open_incident_vehicle_domain
                     ON incidents (vehicle_id, incident_domain)
                     WHERE status <> 'CLOSED';
-                """
+                """ + copy_existing + "COMMIT;"
             )
             self._conn.commit()
 
@@ -95,11 +114,14 @@ class SQLiteIncidentStore:
     def save_profile(self, profile: VehicleShipmentProfile) -> None:
         """Persist or replace the active profile for a vehicle."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            self._conn.execute(
+        with self._lock, self._conn:
+            result = self._conn.execute(
                 """
                 INSERT INTO vehicle_profiles (profile_id, vehicle_id, profile_json, created_at)
-                VALUES (?, ?, ?, ?)
+                SELECT ?, ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM vehicle_profiles WHERE profile_id = ? AND vehicle_id <> ?
+                )
                 ON CONFLICT(vehicle_id) DO UPDATE SET
                     profile_id = excluded.profile_id,
                     profile_json = excluded.profile_json
@@ -109,9 +131,12 @@ class SQLiteIncidentStore:
                     profile.vehicle_id,
                     profile.model_dump_json(),
                     now_iso,
+                    profile.profile_id,
+                    profile.vehicle_id,
                 ),
             )
-            self._conn.commit()
+            if result.rowcount == 0:
+                raise ProfileOwnershipConflict("Profile ID already belongs to a different vehicle")
 
     def get_profile(self, vehicle_id: str) -> Optional[VehicleShipmentProfile]:
         """Fetch the active profile for a vehicle."""
@@ -130,8 +155,8 @@ class SQLiteIncidentStore:
         vehicle_id: str,
         incident_domain: IncidentDomain,
         summary: str,
-        latitude: float,
-        longitude: float,
+        latitude: float | None,
+        longitude: float | None,
         timestamp: datetime,
         driver_report: Optional[str] = None,
         fault_codes: Optional[list[str]] = None,
@@ -210,11 +235,19 @@ class SQLiteIncidentStore:
                     if code not in codes:
                         codes.append(code)
 
+                updated_at = datetime.fromisoformat(existing["updated_at"])
+                new_stamp = timestamp if timestamp.utcoffset() is not None else timestamp.replace(tzinfo=timezone.utc)
+                old_stamp = updated_at if updated_at.utcoffset() is not None else updated_at.replace(tzinfo=timezone.utc)
+                newer = new_stamp >= old_stamp
                 payload = json.loads(existing["latest_payload_json"])
-                if payload_patch:
+                if newer and payload_patch:
                     payload.update(payload_patch)
 
-                merged_summary = summary or existing["summary"]
+                merged_summary = summary if newer and summary else existing["summary"]
+                latitude = latitude if newer and latitude is not None else existing["latitude"]
+                longitude = longitude if newer and longitude is not None else existing["longitude"]
+                timestamp = timestamp if newer else updated_at
+                ts_iso = timestamp.isoformat()
                 self._conn.execute(
                     """
                     UPDATE incidents
@@ -309,6 +342,13 @@ class SQLiteIncidentStore:
             ).fetchone()
         assert row is not None
         return self._row_to_record(row)
+
+    def set_recovery_status(self, incident_id: str, status: IncidentStatus) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE incidents SET status = ? WHERE incident_id = ? AND status <> 'CLOSED'",
+                (status.value, incident_id),
+            )
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> IncidentRecord:

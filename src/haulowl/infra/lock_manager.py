@@ -12,6 +12,14 @@ from pathlib import Path
 from typing import Optional
 
 
+from haulowl.infra.observed import observed
+
+def _as_utc(timestamp: datetime) -> datetime:
+    if timestamp.utcoffset() is None:
+        return timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc)
+
+
 class ResourceLockConflictError(RuntimeError):
     """Raised when an atomic provider reservation conflicts with an active lock."""
 
@@ -72,14 +80,16 @@ class SQLiteResourceLockManager:
         window_end: datetime,
         ttl_seconds: int = 300,
         now: Optional[datetime] = None,
+        owner_token: Optional[str] = None,
     ) -> ResourceLockLease:
         """Atomically reserve (provider_resource_id, window) or raise ResourceLockConflictError."""
+        window_start, window_end = _as_utc(window_start), _as_utc(window_end)
         if window_end <= window_start:
             raise ValueError("window_end must be strictly after window_start")
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
 
-        current_time = now or datetime.now(timezone.utc)
+        current_time = _as_utc(now) if now is not None else datetime.now(timezone.utc)
         expires_at = current_time + timedelta(seconds=ttl_seconds)
 
         with self._thread_lock:
@@ -114,7 +124,7 @@ class SQLiteResourceLockManager:
                     )
 
                 lock_id = f"LCK-{uuid.uuid4().hex[:10].upper()}"
-                owner_token = uuid.uuid4().hex
+                owner_token = owner_token or uuid.uuid4().hex
                 self._conn.execute(
                     """
                     INSERT INTO resource_locks (
@@ -147,6 +157,7 @@ class SQLiteResourceLockManager:
                     self._conn.rollback()
                 raise
 
+    @observed("lease.acquire", kind="lock")
     async def acquire(
         self,
         *,
@@ -156,6 +167,7 @@ class SQLiteResourceLockManager:
         window_end: datetime,
         ttl_seconds: int = 300,
         now: Optional[datetime] = None,
+        owner_token: Optional[str] = None,
     ) -> ResourceLockLease:
         """Async wrapper around atomic lock acquisition."""
         return await asyncio.to_thread(
@@ -166,6 +178,7 @@ class SQLiteResourceLockManager:
             window_end=window_end,
             ttl_seconds=ttl_seconds,
             now=now,
+            owner_token=owner_token,
         )
 
     def release_sync(self, lock_id: str, owner_token: str) -> bool:
@@ -178,6 +191,23 @@ class SQLiteResourceLockManager:
             self._conn.commit()
             return cur.rowcount > 0
 
+    @observed("lease.release", kind="lock")
     async def release(self, lock_id: str, owner_token: str) -> bool:
         """Async wrapper around owner-checked lock release."""
         return await asyncio.to_thread(self.release_sync, lock_id, owner_token)
+
+    async def active(self, now: datetime) -> list[ResourceLockLease]:
+        def read():
+            with self._thread_lock:
+                rows = self._conn.execute(
+                    "SELECT * FROM resource_locks WHERE expires_at > ?", (_as_utc(now).isoformat(),),
+                ).fetchall()
+            return [
+                ResourceLockLease(**{
+                    **dict(row),
+                    **{key: datetime.fromisoformat(row[key]) for key in ("window_start", "window_end", "expires_at")},
+                })
+                for row in rows
+            ]
+
+        return await asyncio.to_thread(read)
