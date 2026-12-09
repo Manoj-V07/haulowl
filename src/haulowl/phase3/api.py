@@ -71,6 +71,9 @@ def create_app(
         app.state.bus, app.state.monitoring, fuel, FoodRestAgent(stop_policy), stop_policy, clock, sessions, formatter,
     )
     app.state.driver_stops = service
+    app.state.driver_tokens = driver_tokens
+    app.state.corridor_inventory = inventory
+    app.state.stop_policy = stop_policy
     ingestion = app.state.ingestion
 
     async def driver_access(vehicle_id: str, authorization: str | None = Header(default=None)):

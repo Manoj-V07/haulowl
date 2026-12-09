@@ -1,0 +1,119 @@
+@import "maplibre-gl/dist/maplibre-gl.css";
+@import "@xyflow/react/dist/style.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-main: #080d14;
+  --bg-sidebar: #0b111b;
+  --bg-card: #111923;
+  --bg-elevated: #16212d;
+  --border-subtle: #202c39;
+  --accent-cyan: #00c8f5;
+  --accent-lime: #c6f64e;
+  --accent-blue: #3975ff;
+  --accent-violet: #a78bfa;
+  --status-success: #22c55e;
+  --status-warning: #f59e0b;
+  --status-critical: #ef4444;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-main);
+  color: var(--text-primary);
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+
+/* Custom sleek dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #080d14;
+}
+::-webkit-scrollbar-thumb {
+  background: #202c39;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #33465a;
+}
+
+/* MapLibre dark overrides */
+.maplibregl-popup-content {
+  background: #111923 !important;
+  color: #f1f5f9 !important;
+  border: 1px solid #202c39 !important;
+  border-radius: 10px !important;
+  padding: 0 !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55) !important;
+}
+.maplibregl-popup-tip {
+  border-top-color: #202c39 !important;
+  border-bottom-color: #202c39 !important;
+}
+.maplibregl-ctrl-group {
+  background: #111923 !important;
+  border: 1px solid #202c39 !important;
+  border-radius: 8px !important;
+  overflow: hidden;
+}
+.maplibregl-ctrl-group button {
+  background: #111923 !important;
+  color: #f1f5f9 !important;
+  border-bottom-color: #202c39 !important;
+}
+.maplibregl-ctrl-group button:hover {
+  background: #16212d !important;
+}
+.maplibregl-ctrl-icon {
+  filter: invert(0.88);
+}
+
+/* React Flow dark overrides */
+.react-flow__background {
+  background-color: #080d14 !important;
+}
+.react-flow__controls {
+  background: #111923 !important;
+  border: 1px solid #202c39 !important;
+  border-radius: 8px !important;
+}
+.react-flow__controls-button {
+  background: #111923 !important;
+  border-bottom: 1px solid #202c39 !important;
+  fill: #94a3b8 !important;
+}
+.react-flow__controls-button:hover {
+  background: #16212d !important;
+  fill: #f1f5f9 !important;
+}
+.react-flow__minimap {
+  background: #0b111b !important;
+  border: 1px solid #202c39 !important;
+  border-radius: 8px !important;
+}
+
+.font-display {
+  font-family: 'Space Grotesk', 'Inter', sans-serif;
+}
+
+.font-mono-tech {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}

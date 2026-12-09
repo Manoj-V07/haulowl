@@ -11,3 +11,6 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+node_modules/
+.pytest_tmp/
+*.tsbuildinfo

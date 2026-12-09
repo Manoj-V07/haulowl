@@ -23,6 +23,7 @@ class IncidentStore(Protocol):
 
     def save_profile(self, profile: VehicleShipmentProfile) -> None: ...
     def get_profile(self, vehicle_id: str) -> Optional[VehicleShipmentProfile]: ...
+    def list_profiles(self) -> list[VehicleShipmentProfile]: ...
     def open_or_correlate_incident(
         self,
         *,
@@ -39,6 +40,9 @@ class IncidentStore(Protocol):
     def get_incident(self, incident_id: str) -> Optional[IncidentRecord]: ...
     def list_open_incidents(
         self, vehicle_id: Optional[str] = None
+    ) -> list[IncidentRecord]: ...
+    def list_incidents(
+        self, vehicle_id: Optional[str] = None, include_closed: bool = True
     ) -> list[IncidentRecord]: ...
     def close_incident(
         self, incident_id: str, closed_at: Optional[datetime] = None
@@ -148,6 +152,14 @@ class SQLiteIncidentStore:
         if row is None:
             return None
         return VehicleShipmentProfile.model_validate_json(row["profile_json"])
+
+    def list_profiles(self) -> list[VehicleShipmentProfile]:
+        """List all registered active vehicle shipment profiles."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT profile_json FROM vehicle_profiles ORDER BY created_at DESC, vehicle_id ASC"
+            ).fetchall()
+        return [VehicleShipmentProfile.model_validate_json(r["profile_json"]) for r in rows]
 
     def open_or_correlate_incident(
         self,
@@ -307,16 +319,25 @@ class SQLiteIncidentStore:
         self, vehicle_id: Optional[str] = None
     ) -> list[IncidentRecord]:
         """List all non-closed incidents, optionally filtered by vehicle."""
+        return self.list_incidents(vehicle_id=vehicle_id, include_closed=False)
+
+    def list_incidents(
+        self, vehicle_id: Optional[str] = None, include_closed: bool = True
+    ) -> list[IncidentRecord]:
+        """List incidents ordered by opened_at, optionally including closed ones."""
         with self._lock:
+            clauses = []
+            params: list[Any] = []
+            if not include_closed:
+                clauses.append("status <> 'CLOSED'")
             if vehicle_id is not None:
-                rows = self._conn.execute(
-                    "SELECT * FROM incidents WHERE status <> 'CLOSED' AND vehicle_id = ? ORDER BY opened_at ASC",
-                    (vehicle_id,),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM incidents WHERE status <> 'CLOSED' ORDER BY opened_at ASC"
-                ).fetchall()
+                clauses.append("vehicle_id = ?")
+                params.append(vehicle_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = self._conn.execute(
+                f"SELECT * FROM incidents {where} ORDER BY opened_at ASC",
+                params,
+            ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
     def close_incident(

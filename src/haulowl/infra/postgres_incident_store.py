@@ -46,6 +46,15 @@ class PostgresIncidentStore:
             ).fetchone()
         return VehicleShipmentProfile.model_validate(row["profile_json"]) if row else None
 
+    def list_profiles(self):
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT DISTINCT ON (vehicle_id) profile_json
+                   FROM vehicle_profiles
+                   ORDER BY vehicle_id, created_at DESC, profile_id DESC"""
+            ).fetchall()
+        return [VehicleShipmentProfile.model_validate(row["profile_json"]) for row in rows]
+
     def open_or_correlate_incident(
         self, *, vehicle_id, incident_domain, summary, latitude, longitude, timestamp,
         driver_report=None, fault_codes=None, payload_patch=None,
@@ -97,11 +106,15 @@ class PostgresIncidentStore:
         return IncidentRecord.model_validate(row) if row else None
 
     def list_open_incidents(self, vehicle_id=None):
+        return self.list_incidents(vehicle_id=vehicle_id, include_closed=False)
+
+    def list_incidents(self, vehicle_id=None, include_closed=True):
         with self.connect() as conn:
             rows = conn.execute(
-                """SELECT * FROM incidents WHERE status <> 'CLOSED'
+                """SELECT * FROM incidents
+                   WHERE (%s OR status <> 'CLOSED')
                    AND (%s::text IS NULL OR vehicle_id = %s) ORDER BY opened_at""",
-                (vehicle_id, vehicle_id),
+                (include_closed, vehicle_id, vehicle_id),
             ).fetchall()
         return [IncidentRecord.model_validate(row) for row in rows]
 

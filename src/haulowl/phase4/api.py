@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from anyio import CancelScope
 from fastapi import Depends, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
 from haulowl.infra.postgres_incident_store import PostgresIncidentStore
@@ -65,6 +66,24 @@ def create_app(
     scanner = RouteSafetyService(guidance, RouteSafetyAgent(safety_feed, navigation_policy))
     guidance.scanner = scanner
     app.state.navigation, app.state.route_safety = guidance, scanner
+    app.state.safety_feed = safety_feed
+    app.state.safety_token = safety_token
+    app.state.navigation_policy = navigation_policy
+    cors_origins = [
+        origin.strip()
+        for origin in os.getenv(
+            "HAULOWL_CORS_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
+        ).split(",")
+        if origin.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     access = [Depends(app.state.driver_access)]
     base = "/driver/{vehicle_id}/navigation"
     ingestion = app.state.ingestion
@@ -132,7 +151,10 @@ def create_app(
     @app.websocket(base + "/ws")
     async def stream(websocket: WebSocket, vehicle_id: str):
         try:
-            await app.state.driver_access(vehicle_id, websocket.headers.get("authorization"))
+            auth_header = websocket.headers.get("authorization")
+            if not auth_header and (token := websocket.query_params.get("token")):
+                auth_header = f"Bearer {token}"
+            await app.state.driver_access(vehicle_id, auth_header)
             async with guidance.lock(vehicle_id):
                 _, state = await guidance.context(vehicle_id)
                 queue = asyncio.Queue(maxsize=1)
@@ -204,5 +226,8 @@ def create_app(
             log.warning("navigation_speech_synthesis_failed", exc_info=True)
             raise SpeechUnavailable("Speech synthesis failed") from exc
         return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+    from haulowl.ui_api import register_ui_routes
+    register_ui_routes(app)
 
     return app

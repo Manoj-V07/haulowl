@@ -131,7 +131,11 @@ def create_app(
     app.state.incidents = incidents
     app.state.monitoring = monitoring
     app.state.ingestion = ingestion
+    app.state.temperatures = temperatures
+    app.state.default_policy = default_policy
+    app.state.profile_policies = profile_policies
     fleet_ingest_token = fleet_ingest_token or os.getenv("HAULOWL_FLEET_INGEST_TOKEN")
+    app.state.fleet_ingest_token = fleet_ingest_token
 
     async def fleet_ingest(authorization: str | None = Header(default=None)):
         if fleet_ingest_token and not (

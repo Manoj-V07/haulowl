@@ -84,6 +84,22 @@ class Journal:
                 ORDER BY updated_at DESC LIMIT ?
                 """, (limit,)).fetchall()]
 
+    def list_entries(self, limit=100, offset=0):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT sequence, previous, digest, entry FROM audit ORDER BY sequence DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        items = []
+        for row in rows:
+            items.append({
+                "sequence": row["sequence"],
+                "previous": row["previous"],
+                "digest": row["digest"],
+                "entry": json.loads(row["entry"]),
+            })
+        return items
+
     def delivery_state(self, booking_id, operation):
         with self.lock:
             row = self.db.execute(

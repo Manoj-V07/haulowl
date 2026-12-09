@@ -1,0 +1,239 @@
+import { useAuthStore } from '@/store/authStore';
+import type {
+  AgentsResponse,
+  AuditLogsResponse,
+  CorridorPOI,
+  DispatcherOverview,
+  IncidentDetailResponse,
+  IncidentListItem,
+  NavigationView,
+  PlanInspection,
+  ProviderResource,
+  RescueExecution,
+  RiskAssessment,
+  SafetyHazard,
+  StopCard,
+  TripRoute,
+  UserRole,
+  VehicleOverview,
+  VehicleShipmentProfile,
+} from '@/types/haulowl';
+
+export class ApiError extends Error {
+  status: number;
+  detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  overrideToken?: string
+): Promise<T> {
+  const token = overrideToken ?? useAuthStore.getState().token;
+  const headers = new Headers(options.headers);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  if (options.body && !(options.body instanceof ArrayBuffer) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, { ...options, headers });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const payload = await res.json();
+      detail = payload.detail || JSON.stringify(payload);
+    } catch {
+      detail = res.statusText || detail;
+    }
+    throw new ApiError(res.status, detail);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return res.json() as Promise<T>;
+  }
+  return res.text() as unknown as T;
+}
+
+export const api = {
+  getAuthConfig: () =>
+    request<{
+      dispatcher_configured: boolean;
+      fleet_ingest_token_required: boolean;
+      driver_vehicles_count: number;
+      enrolled_driver_vehicles: string[];
+      speech_available: boolean;
+      booking_gateway_configured: boolean;
+      journal_enabled: boolean;
+      storage_backend: string;
+    }>('/api/auth/config'),
+
+  verifyAuth: (body: { token: string; role_hint?: UserRole; vehicle_id?: string }) =>
+    request<{
+      authenticated: boolean;
+      role: UserRole;
+      vehicle_id: string | null;
+      capabilities: Record<string, boolean>;
+    }>('/api/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Dispatcher Read APIs
+  getDispatcherOverview: () => request<DispatcherOverview>('/api/dispatcher/overview'),
+  getDispatcherRisks: () => request<RiskAssessment[]>('/dispatcher/risks'),
+  getVehicles: () => request<VehicleOverview[]>('/api/dispatcher/vehicles'),
+  getVehicle: (vehicleId: string) =>
+    request<VehicleOverview>(`/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}`),
+  getIncidents: (params?: { status?: string; domain?: string; vehicle_id?: string; include_closed?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.status) q.set('status', params.status);
+    if (params?.domain) q.set('domain', params.domain);
+    if (params?.vehicle_id) q.set('vehicle_id', params.vehicle_id);
+    if (params?.include_closed !== undefined) q.set('include_closed', String(params.include_closed));
+    const qs = q.toString();
+    return request<IncidentListItem[]>(`/api/dispatcher/incidents${qs ? `?${qs}` : ''}`);
+  },
+  getIncidentDetail: (incidentId: string) =>
+    request<IncidentDetailResponse>(`/api/dispatcher/incidents/${encodeURIComponent(incidentId)}`),
+  getIncidentPlans: (incidentId: string) =>
+    request<{
+      incident_status: string;
+      risk: RiskAssessment | null;
+      planning: PlanInspection;
+      execution: RescueExecution | null;
+    }>(`/incidents/${encodeURIComponent(incidentId)}/plans`),
+  approveRecoveryPlan: (incidentId: string, plan_id: string, approved_backup_plan_ids: string[] = []) =>
+    request<RescueExecution>(`/incidents/${encodeURIComponent(incidentId)}/approve-plan`, {
+      method: 'POST',
+      body: JSON.stringify({ plan_id, approved_backup_plan_ids }),
+    }),
+  getResources: () =>
+    request<{
+      generated_at: string;
+      providers: ProviderResource[];
+      pois: CorridorPOI[];
+      hazards: SafetyHazard[];
+    }>('/api/dispatcher/resources'),
+  getAgents: () => request<AgentsResponse>('/api/dispatcher/agents'),
+  getAuditLogs: (limit = 100, offset = 0) =>
+    request<AuditLogsResponse>(`/api/dispatcher/audit-logs?limit=${limit}&offset=${offset}`),
+  getAuditHead: () => request<{ records: number; digest: string }>('/dispatcher/audit-head'),
+  getWebhookDeadLetters: () => request<Record<string, unknown>[]>('/dispatcher/webhook-dead-letters'),
+  getPolicies: () => request<Record<string, Record<string, unknown>>>('/api/dispatcher/policies'),
+
+  // Fleet Ingestion / Profile Registration
+  registerProfile: (vehicleId: string, profile: VehicleShipmentProfile, ingestToken?: string) =>
+    request<VehicleShipmentProfile>(
+      `/profiles/${encodeURIComponent(vehicleId)}`,
+      { method: 'PUT', body: JSON.stringify(profile) },
+      ingestToken
+    ),
+  sendTelemetry: (tick: Record<string, unknown>, ingestToken?: string) =>
+    request<{ disposition: string }>(
+      '/telemetry',
+      { method: 'POST', body: JSON.stringify(tick) },
+      ingestToken
+    ),
+  submitDriverIncidentText: (body: {
+    vehicle_id: string;
+    report_id: string;
+    timestamp: string;
+    text: string;
+    language?: 'ta' | 'en';
+    reported_domain?: string;
+    immobilized?: boolean;
+    roadside_hazard?: boolean;
+    location?: { latitude: number; longitude: number; speed_kmh?: number };
+  }) =>
+    request<{ dispositions: unknown[] }>('/driver/text', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Driver Co-Pilot & Navigation (scoped to vehicle_id)
+  getDriverOverview: (vehicleId: string, driverToken?: string) =>
+    request<
+      VehicleOverview & {
+        pois: CorridorPOI[];
+        hazards: SafetyHazard[];
+        nearby_recovery_resources: ProviderResource[];
+        speech_available: boolean;
+      }
+    >(`/api/driver/${encodeURIComponent(vehicleId)}/overview`, {}, driverToken),
+
+  assignDriverRoute: (vehicleId: string, route: TripRoute, driverToken?: string) =>
+    request<TripRoute>(
+      `/driver/${encodeURIComponent(vehicleId)}/route`,
+      { method: 'PUT', body: JSON.stringify(route) },
+      driverToken
+    ),
+
+  getDriverStops: (vehicleId: string, driverToken?: string) =>
+    request<StopCard>(`/driver/${encodeURIComponent(vehicleId)}/stops`, {}, driverToken),
+
+  requestDriverStopsText: (vehicleId: string, text: string, language: 'ta' | 'en' = 'en', driverToken?: string) =>
+    request<StopCard>(
+      `/driver/${encodeURIComponent(vehicleId)}/stops/text`,
+      { method: 'POST', body: JSON.stringify({ text, language }) },
+      driverToken
+    ),
+
+  confirmDriverStop: (vehicleId: string, proposalId: string, accepted: boolean, driverToken?: string) =>
+    request<StopCard>(
+      `/driver/${encodeURIComponent(vehicleId)}/stops/${encodeURIComponent(proposalId)}/confirmation`,
+      { method: 'POST', body: JSON.stringify({ accepted }) },
+      driverToken
+    ),
+
+  getDriverNavigation: (vehicleId: string, driverToken?: string) =>
+    request<NavigationView>(`/driver/${encodeURIComponent(vehicleId)}/navigation`, {}, driverToken),
+
+  confirmDriverNavigation: (
+    vehicleId: string,
+    proposalId: string,
+    accepted: boolean,
+    driverToken?: string
+  ) =>
+    request<NavigationView>(
+      `/driver/${encodeURIComponent(vehicleId)}/navigation/${encodeURIComponent(proposalId)}/confirmation`,
+      { method: 'POST', body: JSON.stringify({ accepted }) },
+      driverToken
+    ),
+
+  fetchSpeechBlob: async (path: string, token?: string): Promise<string> => {
+    const authToken = token ?? useAuthStore.getState().token;
+    const res = await fetch(path, {
+      headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, 'Speech synthesis unavailable');
+    }
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
+
+  // Simulation
+  runSimulation: (body: {
+    scenario: 'all' | 'diesel_dry_van_dindigul' | 'bev_range_drop' | 'reefer_cooling_loss_with_tamper';
+    include_safety_hazards?: boolean;
+    assign_routes?: boolean;
+  }) =>
+    request<{ simulated: boolean; scenarios: unknown[] }>('/api/simulation/run', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+};
+
+export function createWebSocketUrl(path: string, token: string): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const sep = path.includes('?') ? '&' : '?';
+  return `${protocol}//${window.location.host}${path}${sep}token=${encodeURIComponent(token)}`;
+}

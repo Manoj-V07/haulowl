@@ -58,6 +58,9 @@ def create_app(
         gateway = WebhookBookingGateway(url, os.getenv("HAULOWL_BOOKING_GATEWAY_TOKEN", ""))
     dispatcher_token = dispatcher_token or os.getenv("HAULOWL_DISPATCHER_TOKEN")
     provider_token = provider_token or os.getenv("HAULOWL_PROVIDER_CALLBACK_TOKEN")
+    app.state.dispatcher_token = dispatcher_token
+    app.state.provider_token = provider_token
+    app.state.recovery_registry = registry
     if watchdog_seconds is None:
         watchdog_seconds = float(os.getenv("HAULOWL_RESCUE_WATCHDOG_SECONDS", "2"))
     if acceptance_seconds is None:
@@ -159,7 +162,10 @@ def create_app(
 
     @app.websocket("/incidents/{incident_id}/plans/ws")
     async def feed(websocket: WebSocket, incident_id: str):
-        if not authorized(websocket.headers.get("authorization"), dispatcher_token):
+        auth_header = websocket.headers.get("authorization")
+        if not auth_header and (token := websocket.query_params.get("token")):
+            auth_header = f"Bearer {token}"
+        if not authorized(auth_header, dispatcher_token):
             await websocket.close(code=1008)
             return
         recovery = app.state.recovery
