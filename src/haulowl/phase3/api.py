@@ -77,8 +77,12 @@ def create_app(
     ingestion = app.state.ingestion
 
     async def driver_access(vehicle_id: str, authorization: str | None = Header(default=None)):
-        if not authorized(authorization, driver_tokens.get(vehicle_id)):
-            raise HTTPException(401, "Vehicle driver credentials required")
+        if authorized(authorization, driver_tokens.get(vehicle_id)):
+            return
+        account_access = getattr(app.state, "account_vehicle_access", None)
+        if account_access and await account_access(vehicle_id, authorization):
+            return
+        raise HTTPException(401, "Vehicle driver credentials required")
 
     app.state.driver_access = driver_access
     app.state.stop_synthesizer = synthesizer

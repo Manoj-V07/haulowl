@@ -11,27 +11,39 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { DriverProvider, useDriver } from './src/context/DriverContext';
 import { LoginScreen } from './src/screens/LoginScreen';
+import { NotificationsScreen } from './src/screens/NotificationsScreen';
 import { ReportProblemScreen } from './src/screens/ReportProblemScreen';
 import { SmartStopsScreen } from './src/screens/SmartStopsScreen';
 import { TripScreen } from './src/screens/TripScreen';
 import { TruckScreen } from './src/screens/TruckScreen';
 import { COLORS } from './src/theme';
 
-type TabId = 'trip' | 'stops' | 'report' | 'truck';
+type TabId = 'trip' | 'alerts' | 'stops' | 'report' | 'profile';
 
 const TABS: {
   id: TabId;
   label: string;
   icon: keyof typeof Ionicons.glyphMap;
 }[] = [
-  { id: 'trip', label: 'Trip', icon: 'navigate' },
+  { id: 'trip', label: 'Trips', icon: 'navigate' },
+  { id: 'alerts', label: 'Alerts', icon: 'notifications' },
   { id: 'stops', label: 'Stops', icon: 'cafe' },
   { id: 'report', label: 'Report', icon: 'alert-circle' },
-  { id: 'truck', label: 'Truck', icon: 'bus' },
+  { id: 'profile', label: 'Profile', icon: 'person-circle' },
 ];
 
 function DriverShell() {
-  const { hydrated, session, overview, wsStatus, banner, dismissBanner, incidents } = useDriver();
+  const {
+    hydrated,
+    session,
+    accountSession,
+    accountData,
+    overview,
+    wsStatus,
+    banner,
+    dismissBanner,
+    incidents,
+  } = useDriver();
   const [activeTab, setActiveTab] = useState<TabId>('trip');
 
   if (!hydrated) {
@@ -42,17 +54,40 @@ function DriverShell() {
     );
   }
 
-  if (!session) {
-    return <LoginScreen />;
+  if (!session && !accountSession) {
+    return <LoginScreen notice={banner?.message} />;
   }
 
   const openIncidentCount = incidents.filter((i) => i.incident.status !== 'CLOSED').length;
-  const wsColor =
-    wsStatus === 'connected'
+  const pendingOfferCount = accountData?.offer?.status === 'PENDING' ? 1 : 0;
+  const safetyAlertsCount = overview?.navigation?.alerts?.length ?? 0;
+  const alertBadgeCount = pendingOfferCount + safetyAlertsCount;
+
+  const wsColor = session
+    ? wsStatus === 'connected'
       ? COLORS.green
       : wsStatus === 'reconnecting'
       ? COLORS.amber
-      : COLORS.textDim;
+      : COLORS.textDim
+    : COLORS.cyan;
+
+  const headerTitle = session
+    ? session.vehicleId
+    : accountData?.name ?? 'HaulOwl Driver';
+  const headerSub = session
+    ? overview?.profile
+      ? `${overview.profile.body_type.replace('_', ' ')} · ${overview.profile.powertrain}`
+      : 'Connecting to dispatcher...'
+    : accountData
+    ? `@${accountData.username} · ${pendingOfferCount ? 'New trip offer waiting' : 'Ready for dispatch'}`
+    : 'Syncing driver profile...';
+  const statusPillText = session
+    ? wsStatus === 'connected'
+      ? 'LIVE'
+      : wsStatus === 'disconnected'
+      ? 'OFFLINE'
+      : 'CONNECTING'
+    : 'STANDBY';
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
@@ -61,20 +96,14 @@ function DriverShell() {
         <View style={styles.topLeft}>
           <Ionicons name="navigate-circle" size={22} color={COLORS.cyan} />
           <View>
-            <Text style={styles.vehicleTitle}>{session.vehicleId}</Text>
-            <Text style={styles.vehicleSub}>
-              {overview?.profile
-                ? `${overview.profile.body_type.replace('_', ' ')} · ${overview.profile.powertrain}`
-                : 'Connecting to dispatcher...'}
-            </Text>
+            <Text style={styles.vehicleTitle}>{headerTitle}</Text>
+            <Text style={styles.vehicleSub}>{headerSub}</Text>
           </View>
         </View>
 
         <View style={styles.wsPill}>
           <View style={[styles.wsDot, { backgroundColor: wsColor }]} />
-          <Text style={styles.wsText}>
-            {wsStatus === 'connected' ? 'DISPATCH LIVE' : wsStatus.toUpperCase()}
-          </Text>
+          <Text style={styles.wsText}>{statusPillText}</Text>
         </View>
       </View>
 
@@ -100,10 +129,15 @@ function DriverShell() {
 
       {/* Screen Content */}
       <View style={styles.body}>
-        {activeTab === 'trip' && <TripScreen />}
+        {activeTab === 'trip' && (
+          <TripScreen onOpenAlertsTab={() => setActiveTab('alerts')} />
+        )}
+        {activeTab === 'alerts' && (
+          <NotificationsScreen onOpenTripTab={() => setActiveTab('trip')} />
+        )}
         {activeTab === 'stops' && <SmartStopsScreen />}
         {activeTab === 'report' && <ReportProblemScreen />}
-        {activeTab === 'truck' && <TruckScreen />}
+        {activeTab === 'profile' && <TruckScreen accountTrip={Boolean(accountSession)} />}
       </View>
 
       {/* Bottom Tab Bar */}
@@ -111,6 +145,8 @@ function DriverShell() {
         {TABS.map((tab) => {
           const active = activeTab === tab.id;
           const isSos = tab.id === 'report';
+          const badgeCount =
+            tab.id === 'report' ? openIncidentCount : tab.id === 'alerts' ? alertBadgeCount : 0;
           const color = active
             ? isSos
               ? COLORS.red
@@ -126,9 +162,21 @@ function DriverShell() {
             >
               <View>
                 <Ionicons name={tab.icon} size={22} color={color} />
-                {isSos && openIncidentCount > 0 ? (
-                  <View style={styles.badge}>
-                    <Text style={styles.badgeText}>{openIncidentCount}</Text>
+                {badgeCount > 0 ? (
+                  <View
+                    style={[
+                      styles.badge,
+                      tab.id === 'alerts' && { backgroundColor: COLORS.lime },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.badgeText,
+                        tab.id === 'alerts' && { color: COLORS.bg },
+                      ]}
+                    >
+                      {badgeCount}
+                    </Text>
                   </View>
                 ) : null}
               </View>
@@ -219,16 +267,11 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: COLORS.border,
     backgroundColor: COLORS.bgElevated,
-    paddingVertical: 6,
+    paddingVertical: 8,
+    paddingHorizontal: 6,
   },
-  tabItem: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 3,
-    paddingVertical: 4,
-  },
-  tabLabel: { fontSize: 11 },
+  tabItem: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 3 },
+  tabLabel: { fontSize: 10, fontWeight: '600' },
   badge: {
     position: 'absolute',
     top: -4,
@@ -239,7 +282,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.red,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 3,
+    paddingHorizontal: 4,
   },
-  badgeText: { color: '#FFFFFF', fontSize: 9, fontWeight: '800' },
+  badgeText: { color: '#fff', fontSize: 9, fontWeight: '900' },
 });

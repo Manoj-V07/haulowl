@@ -4,7 +4,6 @@ import { useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
-  Bot,
   CheckCircle2,
   FlaskConical,
   Plus,
@@ -54,12 +53,6 @@ export function DashboardPage() {
     refetchInterval: 30000,
   });
 
-  const agentsQuery = useQuery({
-    queryKey: ['agents'],
-    queryFn: api.getAgents,
-    refetchInterval: 20000,
-  });
-
   const data = overviewQuery.data;
   const resources = resourcesQuery.data;
 
@@ -106,9 +99,7 @@ export function DashboardPage() {
     );
   }
 
-  const { kpis, vehicles, pending_approvals, active_recoveries, no_feasible_plans, recent_events } = data;
-  const activeAgentCount =
-    agentsQuery.data?.agents.filter((a) => a.invocations > 0).length ?? 0;
+  const { kpis, vehicles, pending_approvals, active_recoveries, no_feasible_plans } = data;
 
   const openIncidentsList = vehicles.flatMap((v) =>
     v.open_incidents.map((inc) => ({ ...inc, simulated: v.simulated }))
@@ -129,7 +120,7 @@ export function DashboardPage() {
             </span>
           </div>
           <p className="mt-0.5 text-xs text-[#94A3B8]">
-            Real-time multi-agent monitoring, risk escalation, and autonomous recovery operations.
+            Track your fleet, review incidents, and manage recovery plans.
           </p>
         </div>
 
@@ -179,7 +170,7 @@ export function DashboardPage() {
           onClick={() => navigate('/incidents')}
         />
         <KpiCard
-          title="Pending HITL"
+          title="Pending approvals"
           value={kpis.pending_approvals}
           subtitle="Awaiting approval"
           icon={Wrench}
@@ -189,7 +180,7 @@ export function DashboardPage() {
         <KpiCard
           title="Active Rescues"
           value={kpis.ongoing_recoveries}
-          subtitle="Agent 5 sagas"
+          subtitle="In progress"
           icon={Wrench}
           accent="cyan"
           onClick={() => navigate('/recovery')}
@@ -201,14 +192,6 @@ export function DashboardPage() {
           icon={CheckCircle2}
           accent="success"
           onClick={() => navigate('/incidents?status=CLOSED')}
-        />
-        <KpiCard
-          title="Active Agents"
-          value={`${activeAgentCount}/9`}
-          subtitle={`${data.bus_dead_letters_count} DLQ`}
-          icon={Bot}
-          accent="violet"
-          onClick={() => navigate('/agents')}
         />
       </div>
 
@@ -252,7 +235,7 @@ export function DashboardPage() {
               {vehicles.length === 0 ? (
                 <EmptyState
                   title="No vehicles registered"
-                  description="Register a shipment profile or run the corridor simulation to stream live vehicles."
+                  description="Add a vehicle and assign a trip to see it here."
                   className="h-full py-6"
                 />
               ) : (
@@ -313,7 +296,7 @@ export function DashboardPage() {
                 Urgent Incidents &amp; Pending Approvals
               </h2>
               <p className="text-[11px] text-[#64748B]">
-                Actionable Loop A assessments and HITL recovery blueprints
+                Incidents that may need your attention
               </p>
             </div>
             <Link to="/incidents" className="text-xs font-medium text-[#3975FF] hover:underline">
@@ -335,7 +318,7 @@ export function DashboardPage() {
                     </span>
                   </div>
                   <span className="font-mono-tech text-[10px] text-[#A78BFA]">
-                    HITL APPROVAL READY
+                    READY FOR APPROVAL
                   </span>
                 </div>
                 <p className="mt-1.5 text-xs text-[#94A3B8]">
@@ -419,22 +402,19 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* Row 3: Performance & Agent Activity Trends + Active Recoveries & Recent AI Decisions */}
+      {/* Fleet activity and active recoveries */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        {/* Fleet Event & Agent Activity Trend */}
+        {/* Fleet activity */}
         <div className="xl:col-span-6 rounded-[10px] border border-[#202C39] bg-[#111923] p-4">
           <div className="mb-3 flex items-center justify-between">
             <div>
               <h2 className="font-display text-sm font-semibold text-[#F1F5F9]">
-                Live Event &amp; Agent Decision Stream
+                Fleet activity
               </h2>
               <p className="text-[11px] text-[#64748B]">
-                Observed domain events across telemetry, risk assessment, and recovery
+                Vehicle updates, incidents, and recovery activity
               </p>
             </div>
-            <Link to="/agents" className="text-xs font-medium text-[#A78BFA] hover:underline">
-              Agent Centre →
-            </Link>
           </div>
 
           {activitySeries.length > 1 ? (
@@ -494,14 +474,14 @@ export function DashboardPage() {
           ) : (
             <EmptyState
               title="Awaiting multi-minute event stream"
-              description="As telemetry ticks, risk updates, and recovery actions occur, live throughput curves populate here."
+              description="Recent vehicle, incident, and recovery updates appear here."
               className="h-44 py-4"
             />
           )}
         </div>
 
-        {/* Active Recoveries & Recent AI Decisions */}
-        <div className="xl:col-span-6 grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* Active recoveries */}
+        <div className="xl:col-span-6">
           <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4">
             <div className="mb-2.5 flex items-center justify-between">
               <h2 className="font-display text-sm font-semibold text-[#F1F5F9]">
@@ -514,7 +494,7 @@ export function DashboardPage() {
             <div className="space-y-2 max-h-44 overflow-y-auto">
               {active_recoveries.length === 0 ? (
                 <p className="py-6 text-center text-xs text-[#64748B]">
-                  No active Agent 5 rescue sagas.
+                  No rescues in progress.
                 </p>
               ) : (
                 active_recoveries.map((r) => (
@@ -540,42 +520,6 @@ export function DashboardPage() {
             </div>
           </div>
 
-          <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4">
-            <div className="mb-2.5 flex items-center justify-between">
-              <h2 className="font-display text-sm font-semibold text-[#F1F5F9]">
-                Recent AI Decisions
-              </h2>
-              <Link to="/agents" className="text-[11px] text-[#A78BFA] hover:underline">
-                Feed
-              </Link>
-            </div>
-            <div className="space-y-2 max-h-44 overflow-y-auto">
-              {recent_events.length === 0 ? (
-                <p className="py-6 text-center text-xs text-[#64748B]">
-                  No recent domain events recorded.
-                </p>
-              ) : (
-                recent_events.slice(0, 6).map((ev) => (
-                  <div
-                    key={ev.event_id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-[#202C39] bg-[#0B111B] px-2.5 py-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate font-mono-tech text-[11px] font-medium text-[#A78BFA]">
-                        {ev.event_type}
-                      </p>
-                      <p className="truncate font-mono-tech text-[10px] text-[#64748B]">
-                        {ev.vehicle_id || ev.incident_id || ev.event_id.slice(0, 10)}
-                      </p>
-                    </div>
-                    <span className="shrink-0 font-mono-tech text-[10px] text-[#64748B]">
-                      {formatRelativeTime(ev.emitted_at)}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
         </div>
       </div>
 

@@ -136,3 +136,77 @@ class PostgresIncidentStore:
                 "UPDATE incidents SET status = %s WHERE incident_id = %s AND status <> 'CLOSED'",
                 (status.value, incident_id),
             )
+
+    def _prepare_dispatch_storage(self):
+        # Existing Postgres deployments can opt into the dispatcher UI without rebuilding the database.
+        if getattr(self, "_dispatch_storage_ready", False):
+            return
+        with self.connect() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(481276529)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS driver_trips (
+                trip_id TEXT PRIMARY KEY, vehicle_id TEXT NOT NULL, status TEXT NOT NULL,
+                assigned_at TIMESTAMPTZ NOT NULL, trip_json JSONB NOT NULL
+            )""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS driver_trips_vehicle_order
+                ON driver_trips (vehicle_id, assigned_at DESC)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS vehicle_routes_cache (
+                vehicle_id TEXT PRIMARY KEY, route_json TEXT NOT NULL
+            )""")
+        self._dispatch_storage_ready = True
+
+    def save_trip(self, trip):
+        from psycopg.types.json import Jsonb
+
+        self._prepare_dispatch_storage()
+        with self.connect() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (trip["vehicle_id"],))
+            if trip["status"] in ("ASSIGNED", "IN_PROGRESS"):
+                cancellation = {"status": "CANCELLED", "cancelled_at": datetime.now(timezone.utc).isoformat()}
+                conn.execute(
+                    """UPDATE driver_trips SET status = 'CANCELLED', trip_json = trip_json || %s
+                       WHERE vehicle_id = %s AND trip_id <> %s AND status IN ('ASSIGNED', 'IN_PROGRESS')""",
+                    (Jsonb(cancellation), trip["vehicle_id"], trip["trip_id"]),
+                )
+            conn.execute(
+                """INSERT INTO driver_trips (trip_id, vehicle_id, status, assigned_at, trip_json)
+                   VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (trip_id) DO UPDATE SET status = EXCLUDED.status, trip_json = EXCLUDED.trip_json""",
+                (trip["trip_id"], trip["vehicle_id"], trip["status"], trip["assigned_at"], Jsonb(trip)),
+            )
+        return trip
+
+    def get_active_trip(self, vehicle_id):
+        self._prepare_dispatch_storage()
+        with self.connect() as conn:
+            row = conn.execute(
+                """SELECT trip_json FROM driver_trips WHERE vehicle_id = %s
+                   AND status IN ('ASSIGNED', 'IN_PROGRESS')
+                   ORDER BY assigned_at DESC, trip_id DESC LIMIT 1""",
+                (vehicle_id,),
+            ).fetchone()
+        return row["trip_json"] if row else None
+
+    def list_trips(self, vehicle_id=None, limit=20):
+        self._prepare_dispatch_storage()
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT trip_json FROM driver_trips WHERE (%s::text IS NULL OR vehicle_id = %s)
+                   ORDER BY assigned_at DESC, trip_id DESC LIMIT %s""",
+                (vehicle_id, vehicle_id, limit),
+            ).fetchall()
+        return [row["trip_json"] for row in rows]
+
+    def save_route_cache(self, vehicle_id, route_json):
+        self._prepare_dispatch_storage()
+        with self.connect() as conn:
+            conn.execute(
+                """INSERT INTO vehicle_routes_cache (vehicle_id, route_json) VALUES (%s, %s)
+                   ON CONFLICT (vehicle_id) DO UPDATE SET route_json = EXCLUDED.route_json""",
+                (vehicle_id, route_json),
+            )
+
+    def list_route_caches(self):
+        self._prepare_dispatch_storage()
+        with self.connect() as conn:
+            rows = conn.execute("SELECT vehicle_id, route_json FROM vehicle_routes_cache").fetchall()
+        return {row["vehicle_id"]: row["route_json"] for row in rows}

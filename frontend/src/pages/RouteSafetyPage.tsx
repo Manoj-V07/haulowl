@@ -11,9 +11,9 @@ import type { HazardKind, SafetyHazard } from '@/types/haulowl';
 const HAZARD_ACTION: Record<HazardKind, string> = {
   theft: 'Relocate planned overnight stop to staffed, well-lit verified truck parking ahead.',
   blackspot: 'Reduce speed ahead of blackspot corridor; maintain safe following distance.',
-  crash: 'Expect lane blockage and emergency response units; evaluate detour if delay > SLA slack.',
-  traffic: 'Monitor projected delay against delivery deadline slack (Agent 9 -> Agent 2 bridge).',
-  closure: 'Halt corridor entry or route via Valhalla truck-legal detour with dispatcher review.',
+  crash: 'Expect blocked lanes and emergency crews. Consider a detour if delivery may be late.',
+  traffic: 'Watch for delays that could affect delivery.',
+  closure: 'Avoid the closed road and check with dispatch for a truck-safe detour.',
 };
 
 export function RouteSafetyPage() {
@@ -78,7 +78,7 @@ export function RouteSafetyPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-[#F1F5F9]">
-            Route Safety Intelligence (Agent 9)
+            Route safety
           </h1>
           <p className="text-xs text-[#94A3B8]">
             Corridor cargo-theft hotspots, crash blackspots, road closures, and verified safe parking locations.

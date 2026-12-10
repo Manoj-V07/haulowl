@@ -33,7 +33,7 @@ export function NotificationsPage() {
             Notifications Centre
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Real-time vehicle alerts, incident triggers, recovery updates, and safety escalations.
+            Vehicle, incident, recovery, and safety updates.
           </p>
         </div>
 
@@ -49,7 +49,7 @@ export function NotificationsPage() {
 
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[#202C39] bg-[#111923] p-3">
         <div className="flex flex-wrap gap-1.5">
-          {(['all', 'incident', 'recovery', 'safety', 'agent', 'system'] as const).map((cat) => (
+          {(['all', 'incident', 'recovery', 'safety', 'system'] as const).map((cat) => (
             <button
               key={cat}
               type="button"
@@ -80,7 +80,7 @@ export function NotificationsPage() {
       {filtered.length === 0 ? (
         <EmptyState
           title="No notifications"
-          description="Live notifications appear automatically as WebSocket domain events arrive."
+          description="New fleet and trip alerts will appear here."
         />
       ) : (
         <div className="space-y-2">

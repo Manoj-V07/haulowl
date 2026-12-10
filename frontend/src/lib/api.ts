@@ -62,15 +62,17 @@ async function request<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(resolveApiUrl(path), { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(resolveApiUrl(path), { ...options, headers });
+  } catch {
+    throw new ApiError(0, 'Unable to connect to HaulOwl. Check your connection and try again.');
+  }
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const payload = await res.json();
-      detail = payload.detail || JSON.stringify(payload);
-    } catch {
-      detail = res.statusText || detail;
-    }
+    const payload = res.status < 500 ? await res.json().catch(() => null) : null;
+    const detail = typeof payload?.detail === 'string' && payload.detail
+      ? payload.detail
+      : 'HaulOwl could not complete the request. Please try again.';
     throw new ApiError(res.status, detail);
   }
   const contentType = res.headers.get('content-type') || '';
@@ -81,18 +83,6 @@ async function request<T>(
 }
 
 export const api = {
-  getAuthConfig: () =>
-    request<{
-      dispatcher_configured: boolean;
-      fleet_ingest_token_required: boolean;
-      driver_vehicles_count: number;
-      enrolled_driver_vehicles: string[];
-      speech_available: boolean;
-      booking_gateway_configured: boolean;
-      journal_enabled: boolean;
-      storage_backend: string;
-    }>('/api/auth/config'),
-
   verifyAuth: (body: { token: string; role_hint?: UserRole; vehicle_id?: string }) =>
     request<{
       authenticated: boolean;
@@ -238,10 +228,18 @@ export const api = {
     return URL.createObjectURL(blob);
   },
 
+  getDriverAccounts: () =>
+    request<Array<{
+      username: string;
+      name: string;
+      offer: { trip_id: string; vehicle_id: string; status: 'PENDING' | 'ACCEPTED' | 'DECLINED' } | null;
+    }>>('/api/dispatcher/drivers'),
+
   // Dispatcher Route Assignment (Origin -> Destination road-snapped)
   assignDispatcherRoute: (
     vehicleId: string,
     body: {
+      driver_username?: string;
       route_id: string;
       origin: GeoLocation;
       destination: GeoLocation;
@@ -256,15 +254,22 @@ export const api = {
       driver_notes?: string;
     }
   ) =>
-    request<{ route: TripRoute; routing_provider: string; trip: DriverTrip }>(
+    request<{ route: TripRoute; routing_provider: string; trip: DriverTrip } | { offer: { trip_id: string } }>(
       `/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/route`,
       { method: 'PUT', body: JSON.stringify(body) }
     ),
 
-  issueDriverToken: (vehicleId: string, token?: string) =>
-    request<{ vehicle_id: string; driver_token: string }>(
-      `/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/driver-token`,
-      { method: 'POST', body: JSON.stringify(token ? { token } : {}) }
+  getTripCode: (vehicleId: string, tripId: string) =>
+    request<{ vehicle_id: string; trip_code: string }>(
+      `/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/trips/${encodeURIComponent(tripId)}/code`,
+      { method: 'POST' }
+    ),
+
+  redeemTripCode: (vehicleId: string, tripCode: string) =>
+    request<{ vehicle_id: string; token: string }>(
+      '/api/driver/trip-code/redeem',
+      { method: 'POST', body: JSON.stringify({ vehicle_id: vehicleId, trip_code: tripCode }) },
+      ''
     ),
 
   // Road-snapped polyline routing

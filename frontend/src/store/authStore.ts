@@ -7,7 +7,7 @@ export interface NotificationItem {
   title: string;
   message: string;
   severity: 'info' | 'warning' | 'critical' | 'success';
-  category: 'incident' | 'recovery' | 'safety' | 'agent' | 'system';
+  category: 'incident' | 'recovery' | 'safety' | 'system';
   timestamp: string;
   read: boolean;
   vehicleId?: string | null;
@@ -100,7 +100,7 @@ export const useAuthStore = create<AuthState>()(
             notif = {
               id: event.event_id,
               title: `Incident Opened · ${event.vehicle_id ?? ''}`,
-              message: `New incident ${event.incident_id ?? ''} detected by Vehicle Monitoring Agent`,
+              message: `New incident ${event.incident_id ?? ''} reported`,
               severity: 'critical',
               category: 'incident',
               timestamp: event.emitted_at,
@@ -112,9 +112,9 @@ export const useAuthStore = create<AuthState>()(
             notif = {
               id: event.event_id,
               title: `Risk Updated · ${event.vehicle_id ?? ''}`,
-              message: `Agent 2 re-evaluated risk for ${event.incident_id ?? ''}`,
+              message: `Risk assessment updated for ${event.incident_id ?? ''}`,
               severity: 'warning',
-              category: 'agent',
+              category: 'incident',
               timestamp: event.emitted_at,
               read: false,
               vehicleId: event.vehicle_id,
@@ -124,7 +124,7 @@ export const useAuthStore = create<AuthState>()(
             notif = {
               id: event.event_id,
               title: `Rescue Update · ${event.vehicle_id ?? ''}`,
-              message: `Agent 5 updated rescue saga (${String(event.payload?.state ?? 'ACTIVE')})`,
+              message: `Your recovery plan has an update.`,
               severity: 'info',
               category: 'recovery',
               timestamp: event.emitted_at,
@@ -136,7 +136,7 @@ export const useAuthStore = create<AuthState>()(
             notif = {
               id: event.event_id,
               title: `Corridor Escalation · ${event.vehicle_id ?? ''}`,
-              message: `Loop B escalated corridor risk to fleet assessment`,
+              message: `A new safety concern was reported along the route.`,
               severity: 'warning',
               category: 'safety',
               timestamp: event.emitted_at,

@@ -12,58 +12,61 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useDriver } from '../context/DriverContext';
-import { driverApi, normalizeBaseUrl } from '../lib/api';
+import { driverApi, normalizeBaseUrl, type DriverAccountSession } from '../lib/api';
 import { COLORS } from '../theme';
 import type { Language } from '../types/haulowl';
 
-export function LoginScreen() {
-  const { draftBaseUrl, setDraftBaseUrl, signIn } = useDriver();
+export function LoginScreen({
+  notice,
+}: {
+  notice?: string;
+} = {}) {
+  const { draftBaseUrl, signIn, signInAccount } = useDriver();
 
   const [serverUrl, setServerUrl] = useState(draftBaseUrl);
-  const [vehicleId, setVehicleId] = useState('TN-57-DV-1042');
-  const [token, setToken] = useState('');
+  const [vehicleId, setVehicleId] = useState('');
+  const [mode, setMode] = useState<'login' | 'register' | 'tripCode'>('login');
+  const [name, setName] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [tripCode, setTripCode] = useState('');
   const [language, setLanguage] = useState<Language>('en');
-  const [enrolledVehicles, setEnrolledVehicles] = useState<string[]>([]);
-  const [checkingServer, setCheckingServer] = useState(false);
-  const [serverInfo, setServerInfo] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const checkServer = async () => {
-    setCheckingServer(true);
-    setError(null);
-    setServerInfo(null);
-    try {
-      const clean = normalizeBaseUrl(serverUrl);
-      const cfg = await driverApi.getAuthConfig(clean);
-      setDraftBaseUrl(clean);
-      setEnrolledVehicles(cfg.enrolled_driver_vehicles || []);
-      if (cfg.enrolled_driver_vehicles?.length) {
-        setVehicleId(cfg.enrolled_driver_vehicles[0]);
-      }
-      setServerInfo(
-        `Connected (${cfg.storage_backend}) · ${cfg.driver_vehicles_count} enrolled vehicle(s)`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach HaulOwl backend');
-    } finally {
-      setCheckingServer(false);
-    }
-  };
-
   const handleLogin = async () => {
-    if (!serverUrl.trim() || !vehicleId.trim() || !token.trim()) {
-      setError('Enter Server URL, Vehicle ID, and Driver Token.');
+    const baseUrl = normalizeBaseUrl(serverUrl);
+    if (!baseUrl) {
+      setError('HaulOwl is unavailable. Contact your dispatcher for help.');
+      return;
+    }
+    if (mode === 'tripCode' ? !vehicleId.trim() || !tripCode.trim() : !username.trim() || !password || (mode === 'register' && !name.trim())) {
+      setError(mode === 'tripCode' ? 'Enter the vehicle ID and trip code from your dispatcher.' : 'Complete all sign-in fields.');
+      return;
+    }
+    if (mode !== 'tripCode' && !/^[a-zA-Z0-9_.-]{3,64}$/.test(username.trim())) {
+      setError('Use at least 3 letters, numbers, dots, hyphens, or underscores in the username.');
+      return;
+    }
+    if (mode !== 'tripCode' && password.length < 8) {
+      setError('Enter a password with at least 8 characters.');
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
+      if (mode !== 'tripCode') {
+        const result = await driverApi.authenticateAccount(baseUrl, username.trim(), password, mode === 'register' ? name.trim() : undefined);
+        await signInAccount({ baseUrl, token: result.token, language });
+        return;
+      }
+      const trip = await driverApi.redeemTripCode(baseUrl, vehicleId, tripCode);
       await signIn({
-        baseUrl: serverUrl,
-        vehicleId,
-        token,
+        baseUrl,
+        vehicleId: trip.vehicle_id,
+        token: trip.token,
         language,
+        tripCodeSession: true,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed');
@@ -87,107 +90,76 @@ export function LoginScreen() {
           </View>
           <View>
             <Text style={styles.brandTitle}>HAULOWL DRIVER</Text>
-            <Text style={styles.brandSub}>Connected Dispatcher &amp; Co-Pilot App</Text>
+            <Text style={styles.brandSub}>Trips, stops and help on the road</Text>
           </View>
         </View>
 
+        {notice && <Text accessibilityLiveRegion="polite" style={styles.notice}>{notice}</Text>}
+
         <View style={styles.card}>
-          <Text style={styles.sectionLabel}>1. DISPATCHER BACKEND URL</Text>
-          <TextInput
-            value={serverUrl}
-            onChangeText={setServerUrl}
-            autoCapitalize="none"
-            autoCorrect={false}
-            placeholder="http://192.168.1.50:8000"
-            placeholderTextColor={COLORS.textDim}
-            style={styles.input}
-          />
-          <View style={styles.presetRow}>
-            <Pressable
-              style={styles.presetChip}
-              onPress={() => setServerUrl('http://10.0.2.2:8000')}
-            >
-              <Text style={styles.presetText}>Android Emu (10.0.2.2)</Text>
-            </Pressable>
-            <Pressable
-              style={styles.presetChip}
-              onPress={() => setServerUrl('http://localhost:8000')}
-            >
-              <Text style={styles.presetText}>Localhost (8000)</Text>
-            </Pressable>
-            <Pressable
-              style={[styles.presetChip, styles.checkChip]}
-              onPress={checkServer}
-              disabled={checkingServer}
-            >
-              {checkingServer ? (
-                <ActivityIndicator size="small" color={COLORS.cyan} />
-              ) : (
-                <Text style={[styles.presetText, { color: COLORS.cyan }]}>
-                  Test &amp; Fetch Trucks
-                </Text>
-              )}
-            </Pressable>
+          {__DEV__ && (
+            <View style={styles.developmentSettings}>
+              <Text style={styles.sectionLabel}>Development server</Text>
+              <TextInput
+                value={serverUrl}
+                onChangeText={setServerUrl}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+                accessibilityLabel="Development server"
+                style={styles.input}
+              />
+            </View>
+          )}
+          <View style={styles.langRow}>
+            {(['login', 'register', 'tripCode'] as const).map((option) => (
+              <Pressable key={option} disabled={submitting} style={[styles.langBtn, mode === option && styles.langBtnActive]} onPress={() => {
+                setMode(option);
+                setError(null);
+              }}>
+                <Text style={styles.langBtnText}>{option === 'login' ? 'Sign in' : option === 'register' ? 'Register' : 'Trip code'}</Text>
+              </Pressable>
+            ))}
           </View>
 
-          {serverInfo ? (
-            <View style={styles.infoBox}>
-              <Ionicons name="checkmark-circle" size={16} color={COLORS.green} />
-              <Text style={styles.infoText}>{serverInfo}</Text>
-            </View>
-          ) : null}
+          {mode === 'tripCode' ? <>
+            <Text style={styles.helpText}>Enter the vehicle ID and trip code your dispatcher shared.</Text>
+            <Text style={styles.sectionLabel}>VEHICLE ID</Text>
+            <TextInput
+              value={vehicleId}
+              onChangeText={setVehicleId}
+              autoCapitalize="characters"
+              autoCorrect={false}
+              accessibilityLabel="Vehicle ID"
+              placeholder="e.g. TN-57-DV-1042"
+              placeholderTextColor={COLORS.textDim}
+              style={styles.input}
+            />
 
-          {enrolledVehicles.length > 0 ? (
-            <View style={styles.enrolledWrap}>
-              <Text style={styles.miniLabel}>ENROLLED VEHICLES</Text>
-              <View style={styles.presetRow}>
-                {enrolledVehicles.map((vid) => (
-                  <Pressable
-                    key={vid}
-                    onPress={() => setVehicleId(vid)}
-                    style={[
-                      styles.vehicleChip,
-                      vehicleId === vid && styles.vehicleChipActive,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.vehicleChipText,
-                        vehicleId === vid && { color: COLORS.bg },
-                      ]}
-                    >
-                      {vid}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-          ) : null}
+            <Text style={[styles.sectionLabel, { marginTop: 14 }]}>TRIP CODE</Text>
+            <TextInput
+              value={tripCode}
+              onChangeText={setTripCode}
+              autoCapitalize="characters"
+              autoCorrect={false}
+              maxLength={32}
+              accessibilityLabel="Trip code"
+              placeholderTextColor={COLORS.textDim}
+              style={styles.input}
+            />
 
-          <Text style={[styles.sectionLabel, { marginTop: 14 }]}>2. VEHICLE ID</Text>
-          <TextInput
-            value={vehicleId}
-            onChangeText={setVehicleId}
-            autoCapitalize="characters"
-            autoCorrect={false}
-            placeholder="TN-57-DV-1042"
-            placeholderTextColor={COLORS.textDim}
-            style={styles.input}
-          />
+          </> : <>
+            {mode === 'register' && <>
+              <Text style={[styles.sectionLabel, { marginTop: 14 }]}>FULL NAME</Text>
+              <TextInput value={name} onChangeText={setName} maxLength={100} style={styles.input} accessibilityLabel="Full name" />
+            </>}
+            <Text style={[styles.sectionLabel, { marginTop: 14 }]}>USERNAME</Text>
+            <TextInput value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} maxLength={64} style={styles.input} accessibilityLabel="Username" />
+            <Text style={[styles.sectionLabel, { marginTop: 14 }]}>PASSWORD</Text>
+            <TextInput value={password} onChangeText={setPassword} secureTextEntry autoCapitalize="none" maxLength={128} placeholder={mode === 'register' ? 'At least 8 characters' : undefined} placeholderTextColor={COLORS.textDim} style={styles.input} accessibilityLabel="Password" />
+          </>}
 
-          <Text style={[styles.sectionLabel, { marginTop: 14 }]}>3. DRIVER ACCESS TOKEN</Text>
-          <TextInput
-            value={token}
-            onChangeText={setToken}
-            autoCapitalize="none"
-            autoCorrect={false}
-            secureTextEntry
-            placeholder="Token from Dispatcher (Trips -> Driver Key)"
-            placeholderTextColor={COLORS.textDim}
-            style={styles.input}
-          />
-
-          <Text style={[styles.sectionLabel, { marginTop: 14 }]}>4. CAB LANGUAGE</Text>
+          <Text style={[styles.sectionLabel, { marginTop: 14 }]}>LANGUAGE</Text>
           <View style={styles.langRow}>
             {(
               [
@@ -232,7 +204,7 @@ export function LoginScreen() {
             ) : (
               <>
                 <Ionicons name="log-in-outline" size={18} color={COLORS.bg} />
-                <Text style={styles.loginBtnText}>Connect to Dispatcher</Text>
+                <Text style={styles.loginBtnText}>{mode === 'register' ? 'Create driver account' : mode === 'login' ? 'Sign in' : 'Open assigned trip'}</Text>
               </>
             )}
           </Pressable>
@@ -290,12 +262,9 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
     marginBottom: 6,
   },
-  miniLabel: {
-    color: COLORS.textDim,
-    fontSize: 10,
-    fontWeight: '700',
-    marginBottom: 6,
-  },
+  developmentSettings: { marginBottom: 14 },
+  helpText: { color: COLORS.textMuted, fontSize: 13, marginVertical: 14 },
+  notice: { color: COLORS.cyan, fontSize: 14 },
   input: {
     backgroundColor: COLORS.bgElevated,
     borderWidth: 1,
@@ -305,48 +274,6 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     color: COLORS.text,
     fontSize: 14,
-  },
-  presetRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 8,
-  },
-  presetChip: {
-    backgroundColor: COLORS.cardMuted,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  checkChip: {
-    borderColor: 'rgba(0, 200, 245, 0.45)',
-  },
-  presetText: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  enrolledWrap: {
-    marginTop: 12,
-  },
-  vehicleChip: {
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  vehicleChipActive: {
-    backgroundColor: COLORS.lime,
-    borderColor: COLORS.lime,
-  },
-  vehicleChipText: {
-    color: COLORS.text,
-    fontSize: 11,
-    fontWeight: '700',
   },
   langRow: {
     flexDirection: 'row',
@@ -368,20 +295,6 @@ const styles = StyleSheet.create({
   langBtnText: {
     color: COLORS.textMuted,
     fontSize: 13,
-  },
-  infoBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginTop: 10,
-    backgroundColor: 'rgba(34, 197, 94, 0.1)',
-    borderRadius: 8,
-    padding: 8,
-  },
-  infoText: {
-    color: COLORS.green,
-    fontSize: 12,
-    flex: 1,
   },
   errorBox: {
     flexDirection: 'row',

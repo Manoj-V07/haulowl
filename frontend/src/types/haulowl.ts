@@ -455,6 +455,7 @@ export interface SafetyHazard {
 export type TripStatus = 'ASSIGNED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
 
 export interface DriverTrip {
+  assigned_to_account?: boolean;
   trip_id: string;
   vehicle_id: string;
   route_id: string;

@@ -189,7 +189,7 @@ export function VehiclesPage() {
       {filtered.length === 0 ? (
         <EmptyState
           title="No registered vehicles"
-          description="Use Trips & Dispatch to register a VehicleShipmentProfile or run the simulation."
+          description="Add a vehicle in Trips & Dispatch."
         />
       ) : (
         <div className="overflow-x-auto rounded-[10px] border border-[#202C39] bg-[#111923]">

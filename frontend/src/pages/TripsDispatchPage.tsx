@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { AlertTriangle, Calendar, CheckCircle2, KeyRound, MapPin, Plus, Route as RouteIcon, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
+import { useAuthStore } from '@/store/authStore';
 import {
   CORRIDOR_HUBS,
   cn,
@@ -70,8 +71,16 @@ const tripSchema = z
 
 type TripFormValues = z.infer<typeof tripSchema>;
 
+function newProfileId() {
+  const random = crypto.getRandomValues(new Uint32Array(2));
+  return 'PROF-' + Array.from(random, (part) => part.toString(16).padStart(8, '0')).join('');
+}
+
 export function TripsDispatchPage() {
   const queryClient = useQueryClient();
+  const isDispatcher = useAuthStore((state) => state.role === 'dispatcher');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const driverUsername = searchParams.get('driver') || undefined;
   const [viewMode, setViewMode] = useState<'timeline' | 'table'>('timeline');
   const [createOpen, setCreateOpen] = useState(false);
 
@@ -89,7 +98,7 @@ export function TripsDispatchPage() {
   });
   const [editDriverNotes, setEditDriverNotes] = useState('');
   const [savingRoute, setSavingRoute] = useState(false);
-  const [driverTokenModal, setDriverTokenModal] = useState<{ vehicleId: string; token: string } | null>(null);
+  const [tripCodeModal, setTripCodeModal] = useState<{ vehicleId: string; code: string } | null>(null);
 
   const vehiclesQuery = useQuery({
     queryKey: ['vehicles'],
@@ -102,13 +111,14 @@ export function TripsDispatchPage() {
     handleSubmit,
     watch,
     setValue,
+    getValues,
     reset,
     formState: { errors, isSubmitting },
   } = useForm<TripFormValues>({
     resolver: zodResolver(tripSchema),
     defaultValues: {
       vehicle_id: '',
-      profile_id: `PROF-${Date.now().toString().slice(-4)}`,
+      profile_id: '',
       body_type: 'DRY_VAN',
       powertrain: 'DIESEL',
       cargo_category: 'GENERAL_DRY',
@@ -206,6 +216,7 @@ export function TripsDispatchPage() {
       const originTag = vals.origin_hub.toUpperCase().replace(/[^A-Z0-9]/g, '');
       const destTag = vals.destination_hub.toUpperCase().replace(/[^A-Z0-9]/g, '');
       await api.assignDispatcherRoute(formattedVehicleId, {
+        driver_username: driverUsername,
         route_id: `${originTag}-${destTag}-${formattedVehicleId}`,
         origin: originPoint,
         destination: destPoint,
@@ -237,7 +248,11 @@ export function TripsDispatchPage() {
         // Route polyline[0] still places the truck on the map if separate fleet ingest token is enforced
       }
 
-      toast.success(`Dispatched ${formattedVehicleId} (${vals.origin_hub} → ${vals.destination_hub})`);
+      if (driverUsername) {
+        toast.success(`Trip offer sent to @${driverUsername}`);
+        setSearchParams({});
+        queryClient.invalidateQueries({ queryKey: ['driver-accounts'] });
+      } else toast.success(`Dispatched ${formattedVehicleId} (${vals.origin_hub} → ${vals.destination_hub})`);
       setCreateOpen(false);
       reset();
       queryClient.invalidateQueries({ queryKey: ['vehicles'] });
@@ -283,6 +298,7 @@ export function TripsDispatchPage() {
       const oTag = editOriginHub.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'ORIG';
       const dTag = editDestHub.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'DEST';
       await api.assignDispatcherRoute(vid, {
+        driver_username: driverUsername,
         route_id: `${oTag}-${dTag}-${vid}`,
         origin: editOriginCoord,
         destination: editDestCoord,
@@ -291,7 +307,11 @@ export function TripsDispatchPage() {
         destination_label: editDestHub,
         driver_notes: editDriverNotes.trim() || undefined,
       });
-      toast.success(`Assigned trip for ${vid} (${editOriginHub} → ${editDestHub})`);
+      if (driverUsername) {
+        toast.success(`Trip offer sent to @${driverUsername}`);
+        setSearchParams({});
+        queryClient.invalidateQueries({ queryKey: ['driver-accounts'] });
+      } else toast.success(`Assigned trip for ${vid} (${editOriginHub} → ${editDestHub})`);
       setRouteEditVehicle(null);
       setEditDriverNotes('');
       queryClient.invalidateQueries({ queryKey: ['vehicles'] });
@@ -301,6 +321,29 @@ export function TripsDispatchPage() {
     } finally {
       setSavingRoute(false);
     }
+  };
+
+  const renderTripCodeButton = (vehicle: VehicleOverview) => {
+    const trip = vehicle.active_trip;
+    if (!isDispatcher || !trip || trip.assigned_to_account) return null;
+
+    return (
+      <button
+        type="button"
+        onClick={async () => {
+          try {
+            const result = await api.getTripCode(vehicle.profile.vehicle_id, trip.trip_id);
+            setTripCodeModal({ vehicleId: result.vehicle_id, code: result.trip_code });
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : 'Could not open trip code');
+          }
+        }}
+        className="inline-flex items-center gap-1 rounded border border-[#202C39] bg-[#16212D] px-2 py-1 text-[10px] text-[#C6F64E] hover:border-[#C6F64E]/50"
+      >
+        <KeyRound className="h-3 w-3" />
+        Trip code
+      </button>
+    );
   };
 
   const vehicles = vehiclesQuery.data ?? [];
@@ -333,13 +376,30 @@ export function TripsDispatchPage() {
 
   return (
     <div className="space-y-4">
+      {driverUsername && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#202C39] bg-[#111923] p-3 text-sm text-[#F1F5F9]">
+          <span>Assigning a trip to @{driverUsername}</span>
+          <div className="flex items-center gap-3">
+            {vehicles.length > 0 && (
+              <select aria-label="Vehicle for trip" className="rounded border border-[#202C39] bg-[#0B111B] p-2" value={routeEditVehicle?.profile.vehicle_id ?? ''} onChange={(event) => {
+                const vehicle = vehicles.find((item) => item.profile.vehicle_id === event.target.value);
+                if (vehicle) openRouteEditor(vehicle);
+              }}>
+                <option value="" disabled>Choose an existing vehicle</option>
+                {vehicles.map((vehicle) => <option key={vehicle.profile.vehicle_id}>{vehicle.profile.vehicle_id}</option>)}
+              </select>
+            )}
+            <button type="button" onClick={() => setSearchParams({})}>Clear driver</button>
+          </div>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-[#F1F5F9]">
             Trips &amp; Dispatch Schedule
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Active vehicle shipment profiles, route destinations, delivery SLA deadlines, and incident delays.
+            Active vehicle shipment profiles, route destinations, delivery deadlines, and incident delays.
           </p>
         </div>
 
@@ -369,7 +429,10 @@ export function TripsDispatchPage() {
 
           <button
             type="button"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => {
+              if (!getValues('profile_id')) setValue('profile_id', newProfileId());
+              setCreateOpen(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#C6F64E] px-3.5 py-2 text-xs font-semibold text-[#080D14] hover:bg-[#C6F64E]/90"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -381,7 +444,7 @@ export function TripsDispatchPage() {
       {vehicles.length === 0 ? (
         <EmptyState
           title="No active trips or shipment profiles"
-          description="Register a VehicleShipmentProfile and route destination or run the corridor simulation."
+          description="Add a vehicle and enter its pickup and delivery locations."
         />
       ) : viewMode === 'timeline' ? (
         <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4 space-y-3">
@@ -470,22 +533,7 @@ export function TripsDispatchPage() {
                       Due {formatRelativeTime(v.profile.delivery_deadline)}
                     </span>
                   )}
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const res = await api.issueDriverToken(v.profile.vehicle_id);
-                        setDriverTokenModal({ vehicleId: res.vehicle_id, token: res.driver_token });
-                      } catch (err) {
-                        toast.error(err instanceof Error ? err.message : 'Failed to issue driver token');
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded border border-[#202C39] bg-[#16212D] px-2 py-1 text-[10px] text-[#C6F64E] hover:border-[#C6F64E]/50"
-                    title="Get Driver Mobile App Token"
-                  >
-                    <KeyRound className="h-3 w-3" />
-                    Driver Key
-                  </button>
+                  {renderTripCodeButton(v)}
                   <button
                     type="button"
                     onClick={() => openRouteEditor(v)}
@@ -551,7 +599,8 @@ export function TripsDispatchPage() {
                       <span className="text-[#22C55E]">On Schedule</span>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-right">
+                  <td className="space-x-2 px-4 py-3 text-right">
+                    {renderTripCodeButton(v)}
                     <button
                       type="button"
                       onClick={() => openRouteEditor(v)}
@@ -818,7 +867,7 @@ export function TripsDispatchPage() {
                 disabled={isSubmitting}
                 className="rounded-lg bg-[#C6F64E] px-4 py-2 text-xs font-semibold text-[#080D14] disabled:opacity-50"
               >
-                {isSubmitting ? 'Dispatching...' : 'Dispatch Trip & Route'}
+                {isSubmitting ? 'Saving trip...' : driverUsername ? 'Send trip offer' : 'Dispatch Trip & Route'}
               </button>
             </div>
           </form>
@@ -963,58 +1012,62 @@ export function TripsDispatchPage() {
                 disabled={savingRoute}
                 className="rounded-lg bg-[#00C8F5] px-4 py-1.5 text-xs font-semibold text-[#080D14] disabled:opacity-50"
               >
-                {savingRoute ? 'Calculating Road Route...' : 'Save Road Route'}
+                {savingRoute ? 'Saving trip...' : driverUsername ? 'Send trip offer' : 'Save Road Route'}
               </button>
             </div>
           </form>
         </div>
       )}
-      {/* Driver Mobile App Token Modal */}
-      {driverTokenModal && (
+      {tripCodeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-md rounded-[10px] border border-[#202C39] bg-[#111923] p-5 shadow-2xl space-y-3">
+          <div role="dialog" aria-modal="true" aria-labelledby="trip-code-title" className="w-full max-w-md rounded-[10px] border border-[#202C39] bg-[#111923] p-5 shadow-2xl space-y-3">
             <div className="flex items-center justify-between border-b border-[#202C39] pb-2">
               <div className="flex items-center gap-2">
                 <KeyRound className="h-4 w-4 text-[#C6F64E]" />
-                <h3 className="font-display text-sm font-bold text-[#F1F5F9]">
-                  Driver Mobile App Credentials
+                <h3 id="trip-code-title" className="font-display text-sm font-bold text-[#F1F5F9]">
+                  Share trip code
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setDriverTokenModal(null)}
+                onClick={() => setTripCodeModal(null)}
+                aria-label="Close trip code"
                 className="text-[#64748B] hover:text-[#F1F5F9]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <p className="text-xs text-[#94A3B8]">
-              Use these credentials in the HaulOwl Driver React Native mobile app to connect to this truck.
+              Share the vehicle ID and trip code with the assigned driver. The code works while this trip is active.
             </p>
             <div className="space-y-2 rounded-lg border border-[#202C39] bg-[#0B111B] p-3 font-mono-tech text-xs">
               <div>
                 <span className="text-[10px] text-[#64748B]">VEHICLE ID</span>
-                <p className="font-bold text-[#00C8F5]">{driverTokenModal.vehicleId}</p>
+                <p className="font-bold text-[#00C8F5]">{tripCodeModal.vehicleId}</p>
               </div>
               <div>
-                <span className="text-[10px] text-[#64748B]">DRIVER TOKEN</span>
-                <p className="break-all font-bold text-[#C6F64E]">{driverTokenModal.token}</p>
+                <span className="text-[10px] text-[#64748B]">TRIP CODE</span>
+                <p className="break-all font-bold text-[#C6F64E]">{tripCodeModal.code}</p>
               </div>
             </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(driverTokenModal.token);
-                  toast.success('Driver token copied');
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(tripCodeModal.code);
+                    toast.success('Trip code copied');
+                  } catch {
+                    toast.error('Select the trip code to copy it manually.');
+                  }
                 }}
                 className="rounded-lg bg-[#C6F64E] px-3.5 py-1.5 text-xs font-semibold text-[#080D14]"
               >
-                Copy Token
+                Copy code
               </button>
               <button
                 type="button"
-                onClick={() => setDriverTokenModal(null)}
+                onClick={() => setTripCodeModal(null)}
                 className="rounded-lg border border-[#202C39] bg-[#16212D] px-3.5 py-1.5 text-xs text-[#94A3B8]"
               >
                 Done

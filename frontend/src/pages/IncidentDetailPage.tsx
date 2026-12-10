@@ -96,7 +96,7 @@ export function IncidentDetailPage() {
       {/* Incident Lifecycle Stepper */}
       <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4">
         <p className="mb-3 font-mono-tech text-[10px] uppercase tracking-wider text-[#64748B]">
-          Backend Incident Lifecycle
+          Incident timeline
         </p>
         <div className="grid grid-cols-5 gap-2">
           {LIFECYCLE_STEPS.map((step, idx) => {
@@ -185,11 +185,11 @@ export function IncidentDetailPage() {
             )}
           </div>
 
-          {/* Agent 2 Risk Assessment */}
+          {/* Risk assessment */}
           <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="font-display text-sm font-semibold text-[#F1F5F9]">
-                Agent 2 Risk Assessment
+                Risk assessment
               </h2>
               <ShieldAlert className="h-4 w-4 text-[#F59E0B]" />
             </div>
@@ -201,14 +201,14 @@ export function IncidentDetailPage() {
                     <p className="font-bold text-[#F1F5F9]">{risk.risk_score}/100</p>
                   </div>
                   <div className="rounded-lg border border-[#202C39] bg-[#0B111B] p-2">
-                    <p className="text-[9px] text-[#64748B]">SLA SLACK</p>
+                    <p className="text-[9px] text-[#64748B]">DELIVERY TIME BUFFER</p>
                     <p className="font-bold text-[#00C8F5]">
                       {risk.deadline_slack_min != null ? `${risk.deadline_slack_min.toFixed(1)}m` : '—'}
                     </p>
                   </div>
                   <div className="rounded-lg border border-[#202C39] bg-[#0B111B] p-2">
                     <p className="text-[9px] text-[#64748B]">
-                      {risk.time_to_breach_min != null ? 'CARGO TTB' : 'RESERVE MARGIN'}
+                      {risk.time_to_breach_min != null ? 'TIME UNTIL CARGO AT RISK' : 'RANGE BUFFER'}
                     </p>
                     <p className="font-bold text-[#F59E0B]">
                       {risk.time_to_breach_min != null
@@ -231,7 +231,7 @@ export function IncidentDetailPage() {
                 </div>
               </div>
             ) : (
-              <p className="text-xs text-[#64748B]">Awaiting Agent 2 risk evaluation.</p>
+              <p className="text-xs text-[#64748B]">Risk assessment pending.</p>
             )}
           </div>
         </div>
@@ -288,7 +288,7 @@ export function IncidentDetailPage() {
                 </div>
                 <div className="rounded border border-[#202C39] bg-[#0B111B] p-2">
                   <span className="text-[#94A3B8]">
-                    {Object.keys(catalog.rejected).length} Filtered by Agent 3
+                    {Object.keys(catalog.rejected).length} Unavailable
                   </span>
                 </div>
               </div>
@@ -296,7 +296,7 @@ export function IncidentDetailPage() {
 
             {execution && (
               <div className="mt-3 rounded-lg border border-[#00C8F5]/35 bg-[#00C8F5]/5 p-2.5 font-mono-tech text-xs">
-                Saga {execution.saga_id.slice(0, 10)} · State:{' '}
+                Recovery status{' '}
                 <span className="font-bold text-[#00C8F5]">{execution.state}</span>
               </div>
             )}

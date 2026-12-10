@@ -1,6 +1,5 @@
 import { Platform } from 'react-native';
 import type {
-  AuthConfigResponse,
   DriverIncidentItem,
   DriverOverview,
   DriverTrip,
@@ -23,6 +22,8 @@ export class ApiError extends Error {
 }
 
 export function defaultBaseUrl(): string {
+  const configured = normalizeBaseUrl(process.env.EXPO_PUBLIC_API_BASE_URL ?? '');
+  if (configured || !__DEV__) return configured;
   if (Platform.OS === 'android') {
     return 'http://10.0.2.2:8000';
   }
@@ -50,19 +51,18 @@ async function request<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(`${cleanBase}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${cleanBase}${path}`, { ...options, headers });
+  } catch {
+    throw new ApiError(0, 'Unable to connect to HaulOwl. Check your connection and try again.');
+  }
 
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const payload = await res.json();
-      detail = payload.detail || JSON.stringify(payload);
-    } catch {
-      detail = res.statusText || detail;
-    }
+    const payload = res.status < 500 ? await res.json().catch(() => null) : null;
+    const detail = typeof payload?.detail === 'string' && payload.detail
+      ? payload.detail
+      : 'HaulOwl could not complete the request. Please try again.';
     throw new ApiError(res.status, detail);
   }
 
@@ -73,9 +73,64 @@ async function request<T>(
   return (await res.text()) as unknown as T;
 }
 
+export type DriverAccountSession = { baseUrl: string; token: string; language: Language };
+
+export type DriverNotification = {
+  id: string;
+  kind: 'trip_offer' | 'dispatch_event';
+  status?: 'PENDING' | 'ACCEPTED' | 'DECLINED';
+  event_type?: string;
+  trip_id?: string;
+  vehicle_id?: string;
+  origin_label?: string | null;
+  destination_label?: string | null;
+  driver_notes?: string | null;
+  title: string;
+  message: string;
+  created_at?: string | null;
+};
+
+export type DriverAccount = {
+  name: string;
+  username: string;
+  can_open_trip?: boolean;
+  offer: {
+    trip_id: string;
+    vehicle_id: string;
+    origin_label: string;
+    destination_label: string;
+    driver_notes: string | null;
+    created_at?: string | null;
+    status: 'PENDING' | 'ACCEPTED' | 'DECLINED';
+  } | null;
+  trip_history?: DriverTrip[];
+  notifications?: DriverNotification[];
+};
+
 export const driverApi = {
-  getAuthConfig: (baseUrl: string) =>
-    request<AuthConfigResponse>(baseUrl, '/api/auth/config'),
+  authenticateAccount: (baseUrl: string, username: string, password: string, name?: string) =>
+    request<{ token: string }>(baseUrl, name === undefined ? '/api/auth/drivers/login' : '/api/auth/drivers/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, name }),
+    }),
+
+  getAccount: ({ baseUrl, token }: DriverAccountSession) =>
+    request<DriverAccount>(baseUrl, '/api/driver-account', {}, token),
+
+  logoutAccount: ({ baseUrl, token }: DriverAccountSession) =>
+    request(baseUrl, '/api/auth/drivers/logout', { method: 'POST' }, token),
+
+  respondToOffer: ({ baseUrl, token }: DriverAccountSession, tripId: string, accepted: boolean) =>
+    request<DriverAccount>(baseUrl, `/api/driver-account/offers/${encodeURIComponent(tripId)}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ accepted }),
+    }, token),
+
+  redeemTripCode: (baseUrl: string, vehicleId: string, tripCode: string) =>
+    request<{ vehicle_id: string; token: string }>(baseUrl, '/api/driver/trip-code/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ vehicle_id: vehicleId.trim(), trip_code: tripCode.trim() }),
+    }),
 
   verifyDriverAuth: (baseUrl: string, vehicleId: string, token: string) =>
     request<{

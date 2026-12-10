@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '@/lib/api';
+import { ApiError, api } from '@/lib/api';
 import {
   cn,
   formatRelativeTime,
@@ -43,7 +43,7 @@ import { EmptyState, ErrorState, LoadingSkeleton } from '@/components/shared/Sta
  */
 export function DriverCommandPage() {
   const { vehicleId: routeParamVehicle } = useParams();
-  const { role, vehicleId: authVehicleId, preferredLanguage } = useAuthStore();
+  const { role, vehicleId: authVehicleId, preferredLanguage, token, clearSession } = useAuthStore();
   const queryClient = useQueryClient();
 
   const [selectedVehicle, setSelectedVehicle] = useState<string>(
@@ -80,6 +80,14 @@ export function DriverCommandPage() {
     enabled: role === 'driver' && Boolean(activeVid),
     refetchInterval: 5000,
   });
+
+  useEffect(() => {
+    if (token.startsWith('drv-trip-') && driverQuery.error instanceof ApiError && driverQuery.error.status === 401) {
+      clearSession();
+      queryClient.clear();
+      toast.info('This trip has ended. Enter a new code to open another trip.');
+    }
+  }, [token, driverQuery.error, clearSession, queryClient]);
 
   const dispatcherVehicleQuery = useQuery({
     queryKey: ['vehicle-detail', activeVid],
@@ -156,7 +164,7 @@ export function DriverCommandPage() {
             }
           : undefined,
       });
-      toast.success('Emergency report dispatched to Agent 1 (Vehicle Monitoring)');
+      toast.success('Emergency report sent to dispatch.');
       setSosText('');
       setSosOpen(false);
       queryClient.invalidateQueries();
@@ -171,7 +179,7 @@ export function DriverCommandPage() {
     return (
       <EmptyState
         title="No vehicle selected"
-        description="Register a vehicle or run the corridor simulation to open the Driver Command Centre."
+        description="Assign a trip to a vehicle to see driver updates."
       />
     );
   }
@@ -746,7 +754,7 @@ export function DriverCommandPage() {
               </button>
             </div>
             <p className="mt-1.5 text-xs text-[#94A3B8]">
-              Dispatches directly to Agent 1 (Vehicle Monitoring) using your latest GPS coordinates.
+              Shares your latest location with dispatch.
             </p>
             <textarea
               required

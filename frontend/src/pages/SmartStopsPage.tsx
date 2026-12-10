@@ -79,7 +79,7 @@ export function SmartStopsPage() {
     setSubmitting(true);
     try {
       await api.requestDriverStopsText(activeVid, queryText.trim(), lang);
-      toast.success('Agents 6 & 7 generated a coordinated stop recommendation');
+      toast.success('Your stop suggestion is ready.');
       setQueryText('');
       queryClient.invalidateQueries({ queryKey: ['driver-overview', activeVid] });
     } catch (err) {
@@ -93,7 +93,7 @@ export function SmartStopsPage() {
     if (!stopCard || !activeVid) return;
     try {
       await api.confirmDriverStop(activeVid, stopCard.proposal_id, accepted);
-      toast.success(accepted ? 'Stop waypoints handed off to Agent 8 (Route Guidance)' : 'Proposal declined');
+      toast.success(accepted ? 'Stops added to the route.' : 'Proposal declined');
       queryClient.invalidateQueries({ queryKey: ['driver-overview', activeVid] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Confirmation failed');
@@ -124,7 +124,7 @@ export function SmartStopsPage() {
     return (
       <EmptyState
         title="No vehicle selected"
-        description="Assign a vehicle and route to run Agent 6 + Agent 7 collaborative stop optimization."
+        description="Select a vehicle with an assigned route to find stops."
       />
     );
   }
@@ -144,7 +144,7 @@ export function SmartStopsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-[#F1F5F9]">
-            Smart Stop Intelligence (Agents 6 + 7)
+            Smart stops
           </h1>
           <p className="text-xs text-[#94A3B8]">
             Unified powertrain reachability, corridor dining review analysis, verified truck parking, and split-stop decoupling.

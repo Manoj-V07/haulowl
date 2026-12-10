@@ -110,7 +110,7 @@ export function RecoveryPage() {
         detail.planning.recommendation.plan_id,
         selectedBackupIds
       );
-      toast.success('Recovery plan approved — Agent 5 executing atomic reservation & booking');
+      toast.success('Recovery plan approved. Bookings are in progress.');
       setApproveModalOpen(false);
       queryClient.invalidateQueries({ queryKey: ['incident-detail', selectedIncidentId] });
       queryClient.invalidateQueries({ queryKey: ['dispatcher-overview'] });
@@ -140,7 +140,7 @@ export function RecoveryPage() {
             Recovery Operations Centre
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Agent 3 compatibility discovery, Agent 4 CP-SAT allocation, HITL approval, and Agent 5 saga execution.
+            Review recovery options, approve plans, and track bookings.
           </p>
         </div>
 
@@ -167,7 +167,7 @@ export function RecoveryPage() {
         <div className="flex items-center gap-2 rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 px-3.5 py-2 text-xs text-[#F59E0B]">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
-            External booking gateway (<code className="font-mono-tech">HAULOWL_BOOKING_GATEWAY_URL</code>) is not configured on this server. Plan inspection and optimization work normally, while dispatching approvals requires a configured booking gateway.
+            You can review recovery plans. Booking is currently unavailable.
           </span>
         </div>
       )}
@@ -175,7 +175,7 @@ export function RecoveryPage() {
       {openItems.length === 0 ? (
         <EmptyState
           title="No active incidents requiring recovery"
-          description="When Agent 1 & 2 escalate a HIGH or URGENT incident, Agent 3 & 4 plans appear here."
+          description="Recovery plans will appear here when an incident needs assistance."
         />
       ) : detailQuery.isLoading || !detail ? (
         <LoadingSkeleton rows={5} />
@@ -207,7 +207,7 @@ export function RecoveryPage() {
               </p>
               {detail.risk?.time_to_breach_min != null && (
                 <p className="text-[#F59E0B]">
-                  Cargo TTB: {detail.risk.time_to_breach_min.toFixed(1)} min
+                  Cargo at risk in {detail.risk.time_to_breach_min.toFixed(1)} min
                 </p>
               )}
             </div>
@@ -386,7 +386,7 @@ export function RecoveryPage() {
 
               <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4">
                 <h3 className="mb-2 font-display text-sm font-semibold text-[#F1F5F9]">
-                  Excluded by Agent 3 Compatibility Checks (
+                  Unavailable resources (
                   {Object.keys(detail.catalog.rejected).length})
                 </h3>
                 <div className="space-y-1.5 max-h-56 overflow-y-auto">
@@ -409,8 +409,8 @@ export function RecoveryPage() {
       <ConfirmDialog
         open={approveModalOpen}
         title="Approve Autonomous Rescue Plan"
-        description={`Confirming will lock assigned resources atomically and dispatch bookings via Agent 5 (${selectedBackupIds.length} backup plan(s) pre-authorized for automatic failover).`}
-        confirmLabel="Approve & Dispatch Saga"
+        description={`Confirm to book resources and allow automatic use of the ${selectedBackupIds.length} selected backup plans if needed.`}
+        confirmLabel="Approve and book"
         tone="lime"
         loading={approving}
         onConfirm={handleApprove}
@@ -444,10 +444,10 @@ function ExecutionSagaPanel({ execution }: { execution: RescueExecution }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <span className="font-mono-tech text-[10px] uppercase tracking-wider text-[#00C8F5]">
-            Agent 5 Checkpointed Saga · {execution.saga_id}
+            Recovery progress
           </span>
           <h3 className="font-display text-sm font-bold text-[#F1F5F9]">
-            Execution State: {execution.state}
+            Status {execution.state}
           </h3>
         </div>
         <span className="font-mono-tech text-[11px] text-[#94A3B8]">

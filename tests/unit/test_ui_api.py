@@ -266,3 +266,143 @@ def test_routes_and_last_telemetry_persist_across_restart(tmp_path):
         assert v["telemetry"]["gps"] is not None
         assert v["route"] is not None
         assert len(v["route"]["polyline"]) > 10
+
+def test_registered_driver_can_decline_and_accept_dispatch_offers(monkeypatch):
+    async def snap(points):
+        return points, "test"
+
+    monkeypatch.setattr("haulowl.ui_api.snap_waypoints_to_road", snap)
+    app = make_test_app()
+    dispatcher = {"Authorization": "Bearer disp-secret"}
+    vehicle_id = "TN-57-DV-1042"
+    assignment_url = f"/api/dispatcher/vehicles/{vehicle_id}/route"
+    route = {
+        "route_id": "TEST-ROUTE",
+        "origin": {"latitude": 10.37, "longitude": 77.98},
+        "destination": {"latitude": 9.93, "longitude": 78.12},
+        "driver_username": "new-driver",
+    }
+
+    with TestClient(app) as client:
+        assert client.post("/api/simulation/run", headers=dispatcher, json={
+            "scenario": "all", "include_safety_hazards": False, "assign_routes": False,
+        }).status_code == 200
+        registration = {"username": "New-Driver", "name": "New Driver", "password": "test-password"}
+        response = client.post("/api/auth/drivers/register", json=registration)
+        assert response.status_code == 201, response.text
+        initial_token = response.json()["token"]
+        assert client.post("/api/auth/drivers/register", json=registration).status_code == 409
+
+        credentials = {"username": "new-driver", "password": "test-password"}
+        assert client.post("/api/auth/drivers/login", json={**credentials, "password": "bad-password"}).status_code == 401
+        login = client.post("/api/auth/drivers/login", json=credentials)
+        assert login.status_code == 200
+        driver = {"Authorization": "Bearer " + login.json()["token"]}
+        assert client.get("/api/driver-account", headers={"Authorization": f"Bearer {initial_token}"}).status_code == 401
+        assert client.get("/api/dispatcher/drivers", headers=driver).status_code == 401
+        assert client.get("/api/dispatcher/drivers", headers=dispatcher).json() == [
+            {"username": "new-driver", "name": "New Driver", "offer": None},
+        ]
+
+        result = client.put(assignment_url, headers=dispatcher, json=route)
+        assert result.status_code == 200, result.text
+        offer = result.json()["offer"]
+        assert offer["status"] == "PENDING"
+        assert client.get("/api/driver-account", headers=driver).json()["offer"] == offer
+        assert client.post(f"/api/driver/{vehicle_id}/trip/start", headers=driver).status_code == 401
+        assert client.put(assignment_url, headers=dispatcher, json=route).status_code == 409
+        decision_url = f"/api/driver-account/offers/{offer['trip_id']}/decision"
+        other = client.post("/api/auth/drivers/register", json={**registration, "username": "other-driver"})
+        other_driver = {"Authorization": "Bearer " + other.json()["token"]}
+        assert client.post(decision_url, headers=other_driver, json={"accepted": True}).status_code == 404
+        declined = client.post(decision_url, headers=driver, json={"accepted": False})
+        assert declined.json()["offer"]["status"] == "DECLINED"
+        assert client.post(decision_url, headers=driver, json={"accepted": True}).status_code == 409
+
+        next_offer = client.put(assignment_url, headers=dispatcher, json=route).json()["offer"]
+        decision_url = f"/api/driver-account/offers/{next_offer['trip_id']}/decision"
+        accepted = client.post(decision_url, headers=driver, json={"accepted": True})
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["can_open_trip"] is True
+        code_url = f"/api/dispatcher/vehicles/{vehicle_id}/trips/{next_offer['trip_id']}/code"
+        assert client.post(code_url, headers=dispatcher).status_code == 409
+        driver_rows = client.get("/api/dispatcher/drivers", headers=dispatcher).json()
+        assert next(row["offer"]["status"] for row in driver_rows if row["username"] == "new-driver") == "ACCEPTED"
+        assert client.post(decision_url, headers=driver, json={"accepted": True}).json() == accepted.json()
+        assert client.get("/api/driver/TN-58-EV-2209/overview", headers=driver).status_code == 401
+
+        trip = client.post(f"/api/driver/{vehicle_id}/trip/start", headers=driver).json()["trip"]
+        assert trip["trip_id"] == next_offer["trip_id"]
+        assert trip["status"] == "IN_PROGRESS"
+        assert client.post(f"/api/driver/{vehicle_id}/trip/complete", headers=driver).status_code == 200
+        account_after = client.get("/api/driver-account", headers=driver).json()
+        assert account_after["can_open_trip"] is False
+        assert len(account_after["trip_history"]) == 1
+        assert account_after["trip_history"][0]["trip_id"] == next_offer["trip_id"]
+        assert account_after["trip_history"][0]["status"] == "COMPLETED"
+        assert len(account_after["notifications"]) >= 1
+        assert client.post("/api/auth/drivers/logout", headers=driver).status_code == 204
+        assert client.get("/api/driver-account", headers=driver).status_code == 401
+
+
+def test_trip_code_grants_access_only_to_the_active_trip(monkeypatch):
+    async def snap(points):
+        return points, "test"
+
+    monkeypatch.setattr("haulowl.ui_api.snap_waypoints_to_road", snap)
+    dispatcher = {"Authorization": "Bearer disp-secret"}
+    vehicle_id = "TN-57-DV-1042"
+    dispatch_url = f"/api/dispatcher/vehicles/{vehicle_id}"
+    driver_url = f"/api/driver/{vehicle_id}"
+    redeem_url = "/api/driver/trip-code/redeem"
+    route = {
+        "route_id": "TEST-ROUTE",
+        "origin": {"latitude": 10.37, "longitude": 77.98},
+        "destination": {"latitude": 9.93, "longitude": 78.12},
+    }
+    trip_code_request = {"vehicle_id": vehicle_id.lower(), "trip_code": "0000-0000-0000-0000"}
+
+    with TestClient(make_test_app()) as client:
+        assert client.post("/api/simulation/run", headers=dispatcher, json={
+            "scenario": "all", "include_safety_hazards": False, "assign_routes": False,
+        }).status_code == 200
+        assignment = client.put(f"{dispatch_url}/route", headers=dispatcher, json=route)
+        assert assignment.status_code == 200, assignment.text
+        trip = assignment.json()["trip"]
+        code_url = f"{dispatch_url}/trips/{trip['trip_id']}/code"
+        assert client.post(code_url).status_code == 401
+        sharing = client.post(code_url, headers=dispatcher)
+        assert sharing.status_code == 200, sharing.text
+        assert sharing.headers["Cache-Control"] == "no-store"
+        code = sharing.json()["trip_code"]
+        assert client.post(code_url, headers=dispatcher).json()["trip_code"] == code
+        assert client.post(redeem_url, json=trip_code_request).status_code == 401
+        assert client.post(redeem_url, json={"vehicle_id": "TN-58-EV-2209", "trip_code": code}).status_code == 401
+
+        redeemed = client.post(redeem_url, json={**trip_code_request, "trip_code": code.lower().replace("-", " ")})
+        assert redeemed.status_code == 200, redeemed.text
+        token = redeemed.json()["token"]
+        assert token != code
+        driver = {"Authorization": f"Bearer {token}"}
+        assert client.post("/api/auth/verify", json={
+            "role_hint": "driver", "vehicle_id": vehicle_id, "token": token,
+        }).status_code == 200
+        overview = client.get(f"{driver_url}/overview", headers=driver)
+        assert overview.json()["active_trip"]["trip_id"] == trip["trip_id"]
+        assert code not in overview.text
+        assert client.get("/api/driver/TN-58-EV-2209/overview", headers=driver).status_code == 401
+        with client.websocket_connect(f"{driver_url}/ws?token={token}") as socket:
+            assert socket.receive_json()["vehicle_id"] == vehicle_id
+
+        replacement = client.put(f"{dispatch_url}/route", headers=dispatcher, json=route).json()["trip"]
+        assert client.post(code_url, headers=dispatcher).status_code == 409
+        assert client.post(redeem_url, json={**trip_code_request, "trip_code": code}).status_code == 401
+        assert client.get(f"{driver_url}/overview", headers=driver).status_code == 401
+        next_code = client.post(f"{dispatch_url}/trips/{replacement['trip_id']}/code", headers=dispatcher).json()["trip_code"]
+        next_request = {**trip_code_request, "trip_code": next_code}
+        next_token = client.post(redeem_url, json=next_request).json()["token"]
+        next_driver = {"Authorization": f"Bearer {next_token}"}
+        assert client.post(f"{driver_url}/trip/start", headers=next_driver).status_code == 200
+        assert client.post(f"{driver_url}/trip/complete", headers=next_driver).status_code == 200
+        assert client.post(redeem_url, json=next_request).status_code == 401
+        assert client.get(f"{driver_url}/overview", headers=next_driver).status_code == 401

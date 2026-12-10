@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Activity, BarChart3, Bot, CheckCircle2, Clock } from 'lucide-react';
+import { Activity, BarChart3, CheckCircle2, Clock } from 'lucide-react';
 import { api } from '@/lib/api';
 import { domainLabel } from '@/lib/utils';
 import { KpiCard } from '@/components/shared/KpiCard';
@@ -33,14 +33,8 @@ export function AnalyticsPage() {
     queryFn: () => api.getIncidents({ include_closed: true }),
   });
 
-  const agentsQuery = useQuery({
-    queryKey: ['agents'],
-    queryFn: api.getAgents,
-  });
-
   const vehicles = vehiclesQuery.data ?? [];
   const incidents = incidentsQuery.data ?? [];
-  const agents = agentsQuery.data?.agents ?? [];
 
   const matchingVehicleIds = useMemo(() => {
     return new Set(
@@ -89,14 +83,6 @@ export function AnalyticsPage() {
     });
     const domainData = Array.from(byDomain.entries()).map(([name, count]) => ({ name, count }));
 
-    const agentLatencyData = agents
-      .filter((a) => a.avg_duration_ms !== null)
-      .map((a) => ({
-        name: `A${a.number}`,
-        avgMs: a.avg_duration_ms ?? 0,
-        calls: a.invocations,
-      }));
-
     return {
       utilization,
       activeTrips,
@@ -104,18 +90,17 @@ export function AnalyticsPage() {
       successRate,
       avgRecoveryMin,
       domainData,
-      agentLatencyData,
     };
-  }, [vehicles, matchingVehicleIds, filteredIncidents, agents]);
+  }, [vehicles, matchingVehicleIds, filteredIncidents]);
 
-  if (vehiclesQuery.isLoading || incidentsQuery.isLoading || agentsQuery.isLoading) {
+  if (vehiclesQuery.isLoading || incidentsQuery.isLoading) {
     return <LoadingSkeleton rows={6} />;
   }
-  if (vehiclesQuery.error || incidentsQuery.error || agentsQuery.error) {
+  if (vehiclesQuery.error || incidentsQuery.error) {
     return (
       <ErrorState
         title="Unable to load analytics"
-        error={vehiclesQuery.error || incidentsQuery.error || agentsQuery.error}
+        error={vehiclesQuery.error || incidentsQuery.error}
       />
     );
   }
@@ -125,7 +110,7 @@ export function AnalyticsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-[#F1F5F9]">
-            Fleet &amp; Agent Analytics
+            Fleet analytics
           </h1>
           <p className="text-xs text-[#94A3B8]">
             Operational metrics computed strictly from recorded incidents, active routes, and OpenTelemetry journal spans.
@@ -187,7 +172,7 @@ export function AnalyticsPage() {
       </div>
 
       {/* Charts */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4">
         <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4">
           <h2 className="mb-3 font-display text-sm font-semibold text-[#F1F5F9]">
             Incident Distribution by Domain
@@ -223,39 +208,6 @@ export function AnalyticsPage() {
           )}
         </div>
 
-        <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="font-display text-sm font-semibold text-[#F1F5F9]">
-              Agent Execution Latency (ms)
-            </h2>
-            <Bot className="h-4 w-4 text-[#A78BFA]" />
-          </div>
-          {metrics.agentLatencyData.length > 0 ? (
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={metrics.agentLatencyData}>
-                  <CartesianGrid stroke="#202C39" strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="name" stroke="#94A3B8" fontSize={10} />
-                  <YAxis stroke="#94A3B8" fontSize={10} unit="ms" />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#0B111B',
-                      borderColor: '#202C39',
-                      fontSize: '11px',
-                    }}
-                  />
-                  <Bar dataKey="avgMs" name="Avg Latency (ms)" fill="#A78BFA" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <EmptyState
-              title="No journal latency spans recorded yet"
-              description="Run operations on the Phase 5 runtime to collect per-agent latency histograms."
-              className="h-64"
-            />
-          )}
-        </div>
       </div>
     </div>
   );

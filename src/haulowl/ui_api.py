@@ -1,8 +1,9 @@
-"""Read-only operational UI API and real-time dispatcher WebSocket bridge."""
+"""Operational dispatcher and driver APIs with real-time updates."""
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -12,9 +13,10 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from anyio import CancelScope
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field, StrictBool
 
+from haulowl.infra.driver_accounts import DriverAccounts, password_hash
 from haulowl.phase1.ingestion import TextSubmission
 from haulowl.phase1.monitor import utcnow
 from haulowl.phase2.api import authorized
@@ -158,6 +160,7 @@ class RoadSnapRequest(BaseModel):
 
 
 class DispatcherRouteAssignRequest(BaseModel):
+    driver_username: str | None = Field(default=None, max_length=64)
     route_id: str = Field(min_length=1, max_length=128)
     origin: GeoLocation
     destination: GeoLocation
@@ -170,6 +173,19 @@ class DispatcherRouteAssignRequest(BaseModel):
     origin_label: str | None = Field(default=None, max_length=160)
     destination_label: str | None = Field(default=None, max_length=160)
     driver_notes: str | None = Field(default=None, max_length=1000)
+
+
+class DriverAccountLogin(BaseModel):
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=128)
+
+
+class DriverRegistration(DriverAccountLogin):
+    name: str = Field(min_length=1, max_length=100, pattern=r"\S")
+
+
+class TripOfferDecision(BaseModel):
+    accepted: StrictBool
 
 
 class DriverTripStartRequest(BaseModel):
@@ -203,6 +219,19 @@ class DriverTelemetryUpdateRequest(BaseModel):
 
 class DriverTokenRequest(BaseModel):
     token: str | None = Field(default=None, min_length=4, max_length=256)
+
+
+class TripCodeRequest(BaseModel):
+    vehicle_id: str = Field(min_length=1, max_length=128)
+    trip_code: str = Field(min_length=1, max_length=32)
+
+
+def _trip_code(secret: str) -> str:
+    return hmac.digest(bytes.fromhex(secret), b"trip-code", "sha256").hex()[:16].upper()
+
+
+def _trip_session(secret: str) -> str:
+    return "drv-trip-" + hmac.digest(bytes.fromhex(secret), b"trip-session", "sha256").hex()
 
 
 def _serialize_policy(profile) -> dict[str, Any]:
@@ -322,8 +351,10 @@ async def _list_all_hazards(app, now: datetime) -> list[dict[str, Any]]:
 
 
 def register_ui_routes(app) -> None:
-    """Attach authenticated read-only UI endpoints and live event WebSocket."""
+    """Attach operational UI endpoints and live event WebSockets."""
     router = APIRouter()
+    accounts = DriverAccounts(app.state.incidents)
+    dispatch_lock = asyncio.Lock()
     if not hasattr(app.state, "simulated_vehicles"):
         app.state.simulated_vehicles = set()
     if not hasattr(app.state, "memory_trips"):
@@ -359,6 +390,10 @@ def register_ui_routes(app) -> None:
         if hasattr(app.state.incidents, "list_trips"):
             return await asyncio.to_thread(app.state.incidents.list_trips, vehicle_id, limit)
         return list(app.state.memory_trips.get(vehicle_id, []))[:limit]
+
+    async def lock_trip_changes():
+        async with dispatch_lock:
+            yield
 
     async def _publish_trip_event(event_type: str, vehicle_id: str, trip: dict[str, Any]) -> None:
         await app.state.bus.publish(
@@ -415,6 +450,171 @@ def register_ui_routes(app) -> None:
             return "fleet_operator"
         raise HTTPException(401, "Fleet or dispatcher credentials required")
 
+    def public_account(account):
+        offer = account["offer"]
+        return {
+            "username": account["username"],
+            "name": account["name"],
+            "offer": {key: value for key, value in offer.items() if key != "route_request"} if offer else None,
+        }
+
+    async def account_for_token(authorization):
+        if authorization and authorization.startswith("Bearer drv-account-"):
+            return await asyncio.to_thread(accounts.find, token=authorization[7:])
+        return None
+
+    async def require_account(authorization: str | None = Header(default=None)):
+        account = await account_for_token(authorization)
+        if account is None:
+            raise HTTPException(401, "Driver account sign-in required")
+        return account
+
+    async def account_vehicle_access(vehicle_id, authorization):
+        account = await account_for_token(authorization)
+        offer = account["offer"] if account else None
+        if not offer or offer["status"] != "ACCEPTED" or offer["vehicle_id"] != vehicle_id:
+            return False
+        trip = await _get_active_trip(vehicle_id)
+        return bool(trip and trip["trip_id"] == offer["trip_id"])
+
+    async def scoped_driver_access(vehicle_id, authorization):
+        if authorization and authorization.startswith("Bearer drv-trip-"):
+            trip = await _get_active_trip(vehicle_id)
+            secret = await asyncio.to_thread(accounts.trip_secret, trip["trip_id"]) if trip else None
+            return bool(secret and authorized(authorization, _trip_session(secret)))
+        return await account_vehicle_access(vehicle_id, authorization)
+
+    app.state.account_vehicle_access = scoped_driver_access
+
+    @router.post("/api/auth/drivers/register", status_code=201)
+    async def register_driver(body: DriverRegistration):
+        username = body.username.lower()
+        token = "drv-account-" + secrets.token_urlsafe(32)
+        if not await asyncio.to_thread(accounts.register, username, body.name.strip(), body.password, token):
+            raise HTTPException(409, "That username is already registered")
+        return {"token": token}
+
+    @router.post("/api/auth/drivers/login")
+    async def login_driver(body: DriverAccountLogin):
+        username = body.username.lower()
+        credentials = await asyncio.to_thread(accounts.credentials, username)
+        salt = credentials["salt"] if credentials else "00" * 16
+        candidate = await asyncio.to_thread(password_hash, body.password, salt)
+        if credentials is None or not secrets.compare_digest(candidate, credentials["password_hash"]):
+            raise HTTPException(401, "Invalid username or password")
+        token = "drv-account-" + secrets.token_urlsafe(32)
+        await asyncio.to_thread(accounts.set_session, username, token)
+        return {"token": token}
+
+    @router.post("/api/auth/drivers/logout", status_code=204)
+    async def logout_driver(authorization: str | None = Header(default=None)):
+        if authorization and authorization.startswith("Bearer drv-account-"):
+            await asyncio.to_thread(accounts.revoke_session, authorization[7:])
+
+    @router.get("/api/dispatcher/drivers", dependencies=[Depends(require_dispatcher)])
+    async def list_driver_accounts():
+        return [public_account(account) for account in await asyncio.to_thread(accounts.list)]
+
+    @router.get("/api/driver-account")
+    async def driver_account(account=Depends(require_account)):
+        data = public_account(account)
+        offer = data["offer"]
+        if offer and offer["status"] == "ACCEPTED":
+            trip = await _get_active_trip(offer["vehicle_id"])
+            data["can_open_trip"] = bool(trip and trip["trip_id"] == offer["trip_id"])
+
+        username = account["username"]
+        vehicle_ids: set[str] = set()
+        if hasattr(app.state.incidents, "list_profiles"):
+            profiles = await asyncio.to_thread(app.state.incidents.list_profiles)
+            vehicle_ids.update(p.vehicle_id for p in profiles)
+        vehicle_ids.update(app.state.memory_trips.keys())
+        if offer:
+            vehicle_ids.add(offer["vehicle_id"])
+
+        trip_history: list[dict[str, Any]] = []
+        seen_trip_ids: set[str] = set()
+        for vid in sorted(vehicle_ids):
+            for item in await _list_trips(vid, limit=50):
+                tid = item.get("trip_id")
+                if tid in seen_trip_ids:
+                    continue
+                if item.get("driver_username") == username or (offer and tid == offer.get("trip_id")):
+                    seen_trip_ids.add(tid)
+                    trip_history.append(item)
+
+        trip_history.sort(
+            key=lambda item: item.get("completed_at") or item.get("started_at") or item.get("assigned_at") or "",
+            reverse=True,
+        )
+
+        notifications: list[dict[str, Any]] = []
+        if offer:
+            offer_titles = {
+                "PENDING": "New Trip Offer from Dispatcher",
+                "ACCEPTED": "Trip Offer Accepted",
+                "DECLINED": "Trip Offer Declined",
+            }
+            notifications.append({
+                "id": f"offer-{offer['trip_id']}",
+                "kind": "trip_offer",
+                "status": offer["status"],
+                "trip_id": offer["trip_id"],
+                "vehicle_id": offer["vehicle_id"],
+                "origin_label": offer.get("origin_label"),
+                "destination_label": offer.get("destination_label"),
+                "driver_notes": offer.get("driver_notes"),
+                "title": offer_titles.get(offer["status"], "Dispatcher Trip Update"),
+                "message": f"{offer.get('origin_label', 'Origin')} → {offer.get('destination_label', 'Destination')} ({offer['vehicle_id']})",
+                "created_at": offer.get("created_at"),
+            })
+
+        driver_vehicles = {t.get("vehicle_id") for t in trip_history if t.get("vehicle_id")}
+        if offer:
+            driver_vehicles.add(offer["vehicle_id"])
+        for ev in reversed(getattr(app.state.bus, "published_events", [])[-100:]):
+            ev_vid = getattr(ev, "vehicle_id", None)
+            if not ev_vid or ev_vid not in driver_vehicles:
+                continue
+            ev_type = getattr(ev, "event_type", "DomainEvent")
+            if ev_type not in (
+                "TripAssigned",
+                "TripStarted",
+                "TripCompleted",
+                "IncidentOpened",
+                "RiskUpdated",
+                "RecoveryPlanningUpdated",
+                "RescueExecutionUpdated",
+                "DriverWaypointsConfirmed",
+            ):
+                continue
+            notifications.append({
+                "id": getattr(ev, "event_id", str(uuid4())),
+                "kind": "dispatch_event",
+                "event_type": ev_type,
+                "vehicle_id": ev_vid,
+                "title": ev_type,
+                "message": f"{ev_type} for vehicle {ev_vid}",
+                "created_at": getattr(ev, "emitted_at", utcnow()).isoformat(),
+            })
+            if len(notifications) >= 25:
+                break
+
+        data["trip_history"] = trip_history
+        data["notifications"] = notifications
+        return data
+
+    @router.post("/api/driver/trip-code/redeem")
+    async def redeem_trip_code(body: TripCodeRequest, response: Response):
+        vehicle_id = body.vehicle_id.strip().upper()
+        code = "".join(body.trip_code.upper().replace("-", "").split())
+        trip = await _get_active_trip(vehicle_id)
+        secret = await asyncio.to_thread(accounts.trip_secret, trip["trip_id"]) if trip else None
+        if not secret or not code.isascii() or not secrets.compare_digest(code, _trip_code(secret)):
+            raise HTTPException(401, "Check the vehicle ID and trip code with your dispatcher.")
+        response.headers["Cache-Control"] = "no-store"
+        return {"vehicle_id": vehicle_id, "token": _trip_session(secret)}
+
     @router.get("/health")
     async def health():
         return {"status": "ok", "service": "haulowl"}
@@ -458,7 +658,7 @@ def register_ui_routes(app) -> None:
         if body.role_hint in (None, "driver"):
             if body.vehicle_id:
                 expected = driver_tokens.get(body.vehicle_id)
-                if authorized(auth_header, expected):
+                if authorized(auth_header, expected) or await scoped_driver_access(body.vehicle_id, auth_header):
                     return {
                         "authenticated": True,
                         "role": "driver",
@@ -715,6 +915,72 @@ def register_ui_routes(app) -> None:
         profile = await asyncio.to_thread(app.state.incidents.get_profile, vehicle_id)
         if profile is None:
             raise HTTPException(404, "Vehicle profile was not found")
+        async with dispatch_lock:
+            drivers = await asyncio.to_thread(accounts.list)
+            active = await _get_active_trip(vehicle_id)
+            for driver in drivers:
+                offer = driver["offer"]
+                if offer and offer["vehicle_id"] == vehicle_id and (
+                    offer["status"] == "PENDING"
+                    or (offer["status"] == "ACCEPTED" and active and active["trip_id"] == offer["trip_id"])
+                ):
+                    raise HTTPException(409, "This vehicle already has a driver trip offer or active driver trip")
+            if not body.driver_username:
+                return await _activate_route(vehicle_id, body)
+            driver = next((item for item in drivers if item["username"] == body.driver_username), None)
+            if driver is None:
+                raise HTTPException(404, "Driver account was not found")
+            previous = driver["offer"]
+            if previous and previous["status"] == "ACCEPTED":
+                current = await _get_active_trip(previous["vehicle_id"])
+                if current and current["trip_id"] == previous["trip_id"]:
+                    raise HTTPException(409, "This driver already has an active trip")
+            if previous and previous["status"] == "PENDING":
+                raise HTTPException(409, "This driver already has a pending trip offer")
+            if active and active["status"] == "IN_PROGRESS":
+                raise HTTPException(409, "This vehicle already has a trip in progress")
+            offer = {
+                "trip_id": f"TRIP-{uuid4().hex[:10].upper()}",
+                "vehicle_id": vehicle_id,
+                "origin_label": body.origin_label or f"{body.origin.latitude:.3f}, {body.origin.longitude:.3f}",
+                "destination_label": body.destination_label or f"{body.destination.latitude:.3f}, {body.destination.longitude:.3f}",
+                "driver_notes": body.driver_notes,
+                "driver_username": driver["username"],
+                "created_at": utcnow().isoformat(),
+                "status": "PENDING",
+                "route_request": body.model_dump(mode="json"),
+            }
+            if not await asyncio.to_thread(accounts.update_offer, driver["username"], driver["offer_json"], offer):
+                raise HTTPException(409, "Driver assignment changed. Refresh and retry.")
+            return {"offer": public_account({**driver, "offer": offer})["offer"]}
+
+    @router.post("/api/driver-account/offers/{trip_id}/decision")
+    async def decide_trip_offer(trip_id: str, body: TripOfferDecision, authorization: str | None = Header(default=None)):
+        async with dispatch_lock:
+            account = await require_account(authorization)
+            offer = account["offer"]
+            if not offer or offer["trip_id"] != trip_id:
+                raise HTTPException(404, "Trip offer was not found")
+            status = "ACCEPTED" if body.accepted else "DECLINED"
+            if offer["status"] == status:
+                return await driver_account(account)
+            if offer["status"] != "PENDING":
+                raise HTTPException(409, "This trip offer has already been answered")
+            vehicle_id = offer["vehicle_id"]
+            active = await _get_active_trip(vehicle_id)
+            if not body.accepted and active and active["trip_id"] == trip_id:
+                raise HTTPException(409, "This trip has already been activated. Retry accepting the offer.")
+            if body.accepted:
+                if active and active["trip_id"] != trip_id and active["status"] == "IN_PROGRESS":
+                    raise HTTPException(409, "This vehicle already has a trip in progress")
+                if not active or active["trip_id"] != trip_id:
+                    await _activate_route(vehicle_id, DispatcherRouteAssignRequest.model_validate(offer["route_request"]), trip_id)
+            offer = {**offer, "status": status}
+            if not await asyncio.to_thread(accounts.update_offer, account["username"], account["offer_json"], offer):
+                raise HTTPException(409, "Trip offer changed. Refresh and retry.")
+            return await driver_account({**account, "offer": offer})
+
+    async def _activate_route(vehicle_id, body, trip_id=None):
         raw_points = [body.origin, *body.waypoints, body.destination]
         snapped_poly, provider = await snap_waypoints_to_road(raw_points)
         route = TripRoute(
@@ -729,7 +995,7 @@ def register_ui_routes(app) -> None:
         assigned = await app.state.driver_stops.assign(vehicle_id, route)
         now_iso = utcnow().isoformat()
         trip = {
-            "trip_id": f"TRIP-{uuid4().hex[:10].upper()}",
+            "trip_id": trip_id or f"TRIP-{uuid4().hex[:10].upper()}",
             "vehicle_id": vehicle_id,
             "route_id": assigned.route_id,
             "origin_label": body.origin_label or f"{body.origin.latitude:.3f}, {body.origin.longitude:.3f}",
@@ -743,6 +1009,8 @@ def register_ui_routes(app) -> None:
             "pod_reference": None,
             "odometer_km": None,
             "assigned_by": "dispatcher",
+            "assigned_to_account": bool(body.driver_username),
+            "driver_username": body.driver_username,
         }
         await _save_trip(trip)
         await _publish_trip_event("TripAssigned", vehicle_id, trip)
@@ -751,6 +1019,23 @@ def register_ui_routes(app) -> None:
             "routing_provider": provider,
             "trip": trip,
         }
+
+    @router.post("/api/dispatcher/vehicles/{vehicle_id}/trips/{trip_id}/code", dependencies=[Depends(require_dispatcher)])
+    async def get_trip_code(vehicle_id: str, trip_id: str, response: Response):
+        async with dispatch_lock:
+            trip = await _get_active_trip(vehicle_id)
+            if not trip or trip["trip_id"] != trip_id:
+                raise HTTPException(409, "This trip is no longer active. Refresh and try again.")
+            assigned_to_account = trip.get("assigned_to_account")
+            if assigned_to_account is None:
+                drivers = await asyncio.to_thread(accounts.list)
+                assigned_to_account = any(driver["offer"] and driver["offer"]["trip_id"] == trip_id for driver in drivers)
+            if assigned_to_account:
+                raise HTTPException(409, "The assigned driver can open this trip from their account.")
+            secret = await asyncio.to_thread(accounts.ensure_trip_secret, trip_id)
+        code = _trip_code(secret)
+        response.headers["Cache-Control"] = "no-store"
+        return {"vehicle_id": vehicle_id, "trip_code": "-".join(code[i:i + 4] for i in range(0, len(code), 4))}
 
     @router.post("/api/dispatcher/vehicles/{vehicle_id}/driver-token", dependencies=[Depends(require_dispatcher)])
     async def issue_driver_token(vehicle_id: str, body: DriverTokenRequest | None = None):
@@ -1105,7 +1390,7 @@ def register_ui_routes(app) -> None:
 
         return {"simulated": True, "scenarios": results}
 
-    @router.post("/api/driver/{vehicle_id}/trip/start", dependencies=[Depends(app.state.driver_access)])
+    @router.post("/api/driver/{vehicle_id}/trip/start", dependencies=[Depends(lock_trip_changes), Depends(app.state.driver_access)])
     async def driver_start_trip(vehicle_id: str, body: DriverTripStartRequest | None = None):
         profile = await asyncio.to_thread(app.state.incidents.get_profile, vehicle_id)
         if profile is None:
@@ -1144,7 +1429,7 @@ def register_ui_routes(app) -> None:
         await _publish_trip_event("TripStarted", vehicle_id, trip)
         return {"trip": trip}
 
-    @router.post("/api/driver/{vehicle_id}/trip/complete", dependencies=[Depends(app.state.driver_access)])
+    @router.post("/api/driver/{vehicle_id}/trip/complete", dependencies=[Depends(lock_trip_changes), Depends(app.state.driver_access)])
     async def driver_complete_trip(vehicle_id: str, body: DriverTripCompleteRequest | None = None):
         profile = await asyncio.to_thread(app.state.incidents.get_profile, vehicle_id)
         if profile is None:
@@ -1319,6 +1604,9 @@ def register_ui_routes(app) -> None:
                         break
                     receive = asyncio.create_task(websocket.receive())
                 if update in done:
+                    if token and token.startswith(("Bearer drv-account-", "Bearer drv-trip-")) and not await scoped_driver_access(vehicle_id, token):
+                        await websocket.close(code=1008)
+                        break
                     await websocket.send_json(update.result())
                     update = asyncio.create_task(queue.get())
         except WebSocketDisconnect:

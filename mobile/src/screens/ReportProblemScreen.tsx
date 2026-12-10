@@ -69,7 +69,7 @@ function tierColor(tier?: UrgencyTier): string {
 }
 
 export function ReportProblemScreen() {
-  const { session, overview, incidents, refreshAll, notify } = useDriver();
+  const { session, incidents, refreshAll, notify } = useDriver();
 
   const [domain, setDomain] = useState<IncidentDomain>('MECHANICAL_BREAKDOWN');
   const [text, setText] = useState('');
@@ -91,21 +91,7 @@ export function ReportProblemScreen() {
         };
       }
     } catch {
-      // Fallback below
-    }
-    if (overview?.telemetry?.gps) {
-      return {
-        latitude: overview.telemetry.gps.latitude,
-        longitude: overview.telemetry.gps.longitude,
-        speed_kmh: overview.telemetry.gps.speed_kmh ?? 0,
-      };
-    }
-    if (overview?.route?.polyline?.[0]) {
-      return {
-        latitude: overview.route.polyline[0].latitude,
-        longitude: overview.route.polyline[0].longitude,
-        speed_kmh: 0,
-      };
+      // The server can use the last vehicle GPS fix when the phone has none.
     }
     return undefined;
   };
@@ -133,7 +119,7 @@ export function ReportProblemScreen() {
         }
       );
       setText('');
-      notify('success', 'Problem sent to Dispatcher & Agent 1!');
+      notify('success', 'Problem reported to your dispatcher.');
       await refreshAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to send report');
@@ -144,11 +130,19 @@ export function ReportProblemScreen() {
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      {!session ? (
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>VEHICLE TRIP REQUIRED FOR SOS</Text>
+          <Text style={styles.emptyText}>
+            Emergency &amp; breakdown reporting attaches to your active assigned truck. Accept a trip offer from the Alerts or Trips tab first.
+          </Text>
+        </View>
+      ) : null}
       <View style={styles.sosCard}>
         <View style={styles.headerRow}>
           <Ionicons name="alert-circle" size={22} color={COLORS.red} />
           <View style={{ flex: 1 }}>
-            <Text style={styles.kicker}>DISPATCHER &amp; AGENT 1 ESCALATION</Text>
+            <Text style={styles.kicker}>CONTACT DISPATCH</Text>
             <Text style={styles.title}>Report Breakdown or Road Problem</Text>
           </View>
         </View>

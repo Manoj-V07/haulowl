@@ -35,7 +35,7 @@ export function SmartStopsScreen() {
     if (!msg) return;
     setSubmitting(true);
     try {
-      await driverApi.requestStopsText(
+      const suggestion = await driverApi.requestStopsText(
         session.baseUrl,
         session.vehicleId,
         session.token,
@@ -43,7 +43,11 @@ export function SmartStopsScreen() {
         overrideLang ?? lang
       );
       if (!textToSend) setQueryText('');
-      notify('success', 'Agents 6 & 7 generated a stop recommendation.');
+      if (suggestion.status === 'unavailable') {
+        notify('info', suggestion.explanation);
+      } else {
+        notify('success', 'Your stop suggestion is ready.');
+      }
       await refreshAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Stop request failed');
@@ -77,6 +81,14 @@ export function SmartStopsScreen() {
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      {!session ? (
+        <View style={styles.card}>
+          <Text style={styles.kicker}>NO ACTIVE VEHICLE TRIP</Text>
+          <Text style={styles.desc}>
+            Smart fuel, EV charging, and rest stop recommendations unlock as soon as you accept a trip offer from the Alerts or Trips tab.
+          </Text>
+        </View>
+      ) : null}
       <View style={styles.card}>
         <View style={styles.headerRow}>
           <View style={{ flex: 1 }}>

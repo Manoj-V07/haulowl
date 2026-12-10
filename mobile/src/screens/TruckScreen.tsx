@@ -5,8 +5,26 @@ import { useDriver } from '../context/DriverContext';
 import { formatRelativeTime } from '../lib/geo';
 import { COLORS } from '../theme';
 
-export function TruckScreen() {
-  const { session, overview, wsStatus, signOut, setLanguage } = useDriver();
+export function TruckScreen({ accountTrip = false }: { accountTrip?: boolean }) {
+  const {
+    session,
+    accountSession,
+    accountData,
+    overview,
+    signOut,
+    signOutAccount,
+    setLanguage,
+  } = useDriver();
+
+  const currentLanguage = session?.language ?? accountSession?.language ?? 'en';
+  const completedCount = (accountData?.trip_history ?? overview?.recent_trips ?? []).filter(
+    (t) => t.status === 'COMPLETED'
+  ).length;
+  const driverStatus = session
+    ? 'On Active Trip'
+    : accountData?.offer?.status === 'PENDING'
+    ? 'Trip Offer Pending'
+    : 'Ready for Dispatch';
 
   const profile = overview?.profile ?? null;
   const telemetry = overview?.telemetry ?? null;
@@ -36,15 +54,47 @@ export function TruckScreen() {
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      {/* Driver Account Profile */}
+      {(accountData || accountSession) ? (
+        <View style={styles.card}>
+          <View style={styles.headerRow}>
+            <View>
+              <Text style={styles.kicker}>DRIVER PROFILE</Text>
+              <Text style={styles.title}>{accountData?.name ?? 'Driver Account'}</Text>
+            </View>
+            <Text style={[styles.freshness, { color: session ? COLORS.lime : COLORS.cyan }]}>
+              {driverStatus}
+            </Text>
+          </View>
+          <View style={styles.specRow}>
+            <Text style={styles.specKey}>Username</Text>
+            <Text style={styles.specVal}>
+              {accountData?.username ? `@${accountData.username}` : '—'}
+            </Text>
+          </View>
+          <View style={styles.specRow}>
+            <Text style={styles.specKey}>Assigned Vehicle</Text>
+            <Text style={styles.specVal}>
+              {session?.vehicleId ?? accountData?.offer?.vehicle_id ?? 'Unassigned'}
+            </Text>
+          </View>
+          <View style={styles.specRow}>
+            <Text style={styles.specKey}>Completed Trips</Text>
+            <Text style={styles.specVal}>{completedCount}</Text>
+          </View>
+        </View>
+      ) : null}
+
       {/* Live Telemetry */}
+      {session ? (
       <View style={styles.card}>
         <View style={styles.headerRow}>
           <View>
-            <Text style={styles.kicker}>VEHICLE TELEMETRY</Text>
+            <Text style={styles.kicker}>VEHICLE STATUS</Text>
             <Text style={styles.title}>{profile?.vehicle_id ?? session?.vehicleId}</Text>
           </View>
           <Text style={styles.freshness}>
-            Ping {formatRelativeTime(telemetry?.last_tick)}
+            Updated {formatRelativeTime(telemetry?.last_tick)}
           </Text>
         </View>
 
@@ -54,7 +104,7 @@ export function TruckScreen() {
             <Text style={[styles.cellValue, { color: COLORS.cyan }]}>{speed}</Text>
           </View>
           <View style={styles.cell}>
-            <Text style={styles.cellLabel}>{isBEV ? 'BATTERY SOC' : 'FUEL LEVEL'}</Text>
+            <Text style={styles.cellLabel}>{isBEV ? 'BATTERY LEVEL' : 'FUEL LEVEL'}</Text>
             <Text style={styles.cellValue}>{fuelOrSoc}</Text>
           </View>
           <View style={styles.cell}>
@@ -75,8 +125,10 @@ export function TruckScreen() {
           </View>
         </View>
       </View>
+      ) : null}
 
       {/* Active Alerts */}
+      {session ? (
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>CORRIDOR &amp; SAFETY ALERTS ({alerts.length})</Text>
         {alerts.length === 0 ? (
@@ -96,6 +148,7 @@ export function TruckScreen() {
             ))
         )}
       </View>
+      ) : null}
 
       {/* Shipment Profile */}
       {profile ? (
@@ -129,15 +182,7 @@ export function TruckScreen() {
 
       {/* Settings & Connection */}
       <View style={styles.card}>
-        <Text style={styles.sectionTitle}>DISPATCHER CONNECTION</Text>
-        <View style={styles.specRow}>
-          <Text style={styles.specKey}>Backend URL</Text>
-          <Text style={styles.specVal}>{session?.baseUrl}</Text>
-        </View>
-        <View style={styles.specRow}>
-          <Text style={styles.specKey}>Live Stream</Text>
-          <Text style={[styles.specVal, { color: COLORS.cyan }]}>{wsStatus.toUpperCase()}</Text>
-        </View>
+        <Text style={styles.sectionTitle}>PREFERENCES</Text>
 
         <View style={styles.langRow}>
           <Text style={styles.specKey}>Preferred Language</Text>
@@ -148,13 +193,13 @@ export function TruckScreen() {
                 onPress={() => setLanguage(code)}
                 style={[
                   styles.langPill,
-                  session?.language === code && styles.langPillActive,
+                  currentLanguage === code && styles.langPillActive,
                 ]}
               >
                 <Text
                   style={[
                     styles.langPillText,
-                    session?.language === code && { color: COLORS.bg },
+                    currentLanguage === code && { color: COLORS.bg },
                   ]}
                 >
                   {code === 'en' ? 'EN' : 'தமிழ்'}
@@ -164,9 +209,12 @@ export function TruckScreen() {
           </View>
         </View>
 
-        <Pressable style={styles.logoutBtn} onPress={signOut}>
+        <Pressable
+          style={styles.logoutBtn}
+          onPress={accountTrip || accountSession ? signOutAccount : signOut}
+        >
           <Ionicons name="log-out-outline" size={18} color={COLORS.red} />
-          <Text style={styles.logoutText}>Sign Out / Switch Truck</Text>
+          <Text style={styles.logoutText}>Sign out</Text>
         </Pressable>
       </View>
     </ScrollView>

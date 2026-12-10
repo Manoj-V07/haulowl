@@ -1,15 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
   BarChart3,
   Bell,
-  Bot,
   ChevronRight,
   Compass,
-  FileText,
-  FlaskConical,
   LayoutDashboard,
   LogOut,
   Map as MapIcon,
@@ -25,15 +23,12 @@ import {
   UserCheck,
   Wrench,
 } from 'lucide-react';
-import { toast } from 'sonner';
-import { api } from '@/lib/api';
 import { cn, formatRelativeTime } from '@/lib/utils';
 import { useAuthStore } from '@/store/authStore';
 import { useRealtimeStream } from '@/hooks/useRealtimeStream';
 import { HaulOwlLogo } from '@/components/shared/HaulOwlLogo';
 import { ConnectionBadge } from '@/components/shared/StatusBadges';
 import type { UserRole } from '@/types/haulowl';
-import { useQueryClient } from '@tanstack/react-query';
 
 interface NavItem {
   label: string;
@@ -71,9 +66,8 @@ const NAV_GROUPS: NavGroup[] = [
     ],
   },
   {
-    title: 'Intelligence',
+    title: 'Incidents & Safety',
     items: [
-      { label: 'AI Agent Centre', to: '/agents', icon: Bot, roles: ['dispatcher'] },
       { label: 'Incident Centre', to: '/incidents', icon: AlertTriangle, roles: ['dispatcher'] },
       { label: 'Recovery Centre', to: '/recovery', icon: Wrench, roles: ['dispatcher'] },
       { label: 'Route Safety', to: '/safety', icon: ShieldAlert, roles: ['dispatcher', 'driver'] },
@@ -91,7 +85,6 @@ const NAV_GROUPS: NavGroup[] = [
         roles: ['dispatcher', 'driver', 'fleet_operator'],
         badgeKey: 'notifications',
       },
-      { label: 'Audit Logs', to: '/audit-logs', icon: FileText, roles: ['dispatcher'] },
       { label: 'Settings', to: '/settings', icon: Settings, roles: ['dispatcher', 'driver', 'fleet_operator'] },
     ],
   },
@@ -102,17 +95,15 @@ const ROUTE_TITLES: Record<string, string> = {
   '/driver': 'Driver Command Centre',
   '/live-fleet': 'Live Fleet Radar',
   '/vehicles': 'Vehicles & Digital Twin',
-  '/drivers': 'Driver Sessions & Co-Pilot',
+  '/drivers': 'Drivers',
   '/trips': 'Trips & Dispatch Timeline',
-  '/agents': 'AI Agent Command Centre',
   '/incidents': 'Incident Management Centre',
   '/recovery': 'Recovery Operations Centre',
   '/safety': 'Route Safety Intelligence',
   '/smart-stops': 'Smart Stop Intelligence',
   '/analytics': 'Fleet Analytics & Performance',
   '/notifications': 'Notifications Centre',
-  '/audit-logs': 'Cryptographic Audit Journal',
-  '/settings': 'Platform Settings & Policies',
+  '/settings': 'Settings',
 };
 
 export function AppShell() {
@@ -133,7 +124,6 @@ export function AppShell() {
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [simulating, setSimulating] = useState(false);
 
   const unreadCount = useMemo(
     () => notifications.filter((n) => !n.read).length,
@@ -167,23 +157,6 @@ export function AppShell() {
       navigate(`/live-fleet?search=${encodeURIComponent(q)}`);
     } else {
       navigate(`/vehicles`);
-    }
-  };
-
-  const handleRunSimulation = async () => {
-    setSimulating(true);
-    try {
-      await api.runSimulation({
-        scenario: 'all',
-        include_safety_hazards: true,
-        assign_routes: true,
-      });
-      toast.success('Corridor simulation injected (Diesel Dry Van, BEV, Reefer + Hazards)');
-      queryClient.invalidateQueries();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Simulation failed');
-    } finally {
-      setSimulating(false);
     }
   };
 
@@ -257,18 +230,6 @@ export function AppShell() {
 
       {/* Bottom Session Info */}
       <div className="border-t border-[#202C39] p-2.5">
-        {role === 'dispatcher' && (!sidebarCollapsed || isMobile) && (
-          <button
-            type="button"
-            disabled={simulating}
-            onClick={handleRunSimulation}
-            className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#A78BFA]/35 bg-[#A78BFA]/10 px-2.5 py-1.5 font-mono-tech text-[11px] font-medium text-[#A78BFA] hover:bg-[#A78BFA]/20 disabled:opacity-50"
-          >
-            <FlaskConical className="h-3.5 w-3.5" />
-            {simulating ? 'Seeding Corridor...' : 'Run Corridor Sim'}
-          </button>
-        )}
-
         <div
           className={cn(
             'flex items-center justify-between gap-2 rounded-lg border border-[#202C39] bg-[#111923] px-2.5 py-2',
@@ -289,6 +250,7 @@ export function AppShell() {
             type="button"
             onClick={() => {
               clearSession();
+              queryClient.clear();
               navigate('/login');
             }}
             title="Sign out"

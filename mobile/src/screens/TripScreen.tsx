@@ -20,8 +20,26 @@ import { formatRelativeTime, formatShortTime, routeTotalKm } from '../lib/geo';
 import { COLORS } from '../theme';
 import type { GeoLocation } from '../types/haulowl';
 
-export function TripScreen() {
-  const { session, overview, refreshAll, notify } = useDriver();
+const CORRIDOR_PREVIEW: GeoLocation[] = [
+  { latitude: 10.3673, longitude: 77.9803 },
+  { latitude: 10.2734, longitude: 77.9206 },
+  { latitude: 10.1659, longitude: 77.9183 },
+  { latitude: 10.0540, longitude: 77.9924 },
+  { latitude: 9.9252, longitude: 78.1198 },
+];
+
+export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void } = {}) {
+  const {
+    session,
+    accountSession,
+    accountData,
+    overview,
+    refreshAll,
+    refreshAccount,
+    respondToOffer,
+    notify,
+    signOut,
+  } = useDriver();
   const [refreshing, setRefreshing] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [autoGps, setAutoGps] = useState(false);
@@ -33,12 +51,21 @@ export function TripScreen() {
 
   const route = overview?.route ?? null;
   const activeTrip = overview?.active_trip ?? null;
-  const recentTrips = overview?.recent_trips ?? [];
+  const recentTrips = useMemo(() => {
+    const merged = [...(overview?.recent_trips ?? []), ...(accountData?.trip_history ?? [])];
+    const seen = new Set<string>();
+    return merged.filter((item) => {
+      if (seen.has(item.trip_id)) return false;
+      seen.add(item.trip_id);
+      return true;
+    });
+  }, [overview?.recent_trips, accountData?.trip_history]);
   const navigation = overview?.navigation ?? null;
   const telemetry = overview?.telemetry ?? null;
   const profile = overview?.profile ?? null;
+  const pendingOffer = accountData?.offer?.status === 'PENDING' ? accountData.offer : null;
 
-  const activePolyline = navigation?.approved_path?.polyline || route?.polyline || null;
+  const activePolyline = navigation?.approved_path?.polyline || route?.polyline || CORRIDOR_PREVIEW;
   const totalKm = useMemo(() => routeTotalKm(route?.polyline), [route?.polyline]);
   const progressKm = navigation?.route_progress_km ?? 0;
   const remainingKm = Math.max(0, totalKm - progressKm);
@@ -161,7 +188,12 @@ export function TripScreen() {
       setOdometerKm('');
       setCompletionNotes('');
       setAutoGps(false);
-      notify('success', 'Trip completed and ePOD sent to dispatcher!');
+      if (session.accountTrip || session.tripCodeSession) {
+        await signOut();
+        if (session.tripCodeSession) notify('success', 'Trip completed. Dispatch has been notified.');
+        return;
+      }
+      notify('success', 'Trip completed and delivery confirmation sent to dispatch.');
       await refreshAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Could not complete trip');
@@ -192,7 +224,7 @@ export function TripScreen() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await refreshAll();
+    await Promise.all([refreshAll(), refreshAccount()]);
     setRefreshing(false);
   };
 
@@ -351,7 +383,7 @@ export function TripScreen() {
                     ) : (
                       <>
                         <Ionicons name="play" size={18} color={COLORS.bg} />
-                        <Text style={styles.primaryBtnText}>Accept &amp; Start Trip</Text>
+                        <Text style={styles.primaryBtnText}>Start Trip</Text>
                       </>
                     )}
                   </Pressable>
@@ -400,13 +432,64 @@ export function TripScreen() {
                 ) : null}
               </View>
             </>
+          ) : pendingOffer ? (
+            <View style={styles.emptyTrip}>
+              <Ionicons name="paper-plane" size={28} color={COLORS.lime} />
+              <Text style={styles.routeTitle}>
+                {pendingOffer.origin_label} → {pendingOffer.destination_label}
+              </Text>
+              <Text style={styles.emptyTripText}>
+                New trip offer for {pendingOffer.vehicle_id}
+                {pendingOffer.driver_notes ? ` · ${pendingOffer.driver_notes}` : ''}
+              </Text>
+              <View style={styles.inProgressActions}>
+                <Pressable
+                  style={styles.secondaryBtn}
+                  disabled={busyAction === 'offer'}
+                  onPress={async () => {
+                    setBusyAction('offer');
+                    try {
+                      await respondToOffer(pendingOffer.trip_id, false);
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  <Text style={styles.secondaryBtnText}>Decline</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.completeBtn}
+                  disabled={busyAction === 'offer'}
+                  onPress={async () => {
+                    setBusyAction('offer');
+                    try {
+                      await respondToOffer(pendingOffer.trip_id, true);
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  <Ionicons name="checkmark-circle" size={16} color={COLORS.bg} />
+                  <Text style={styles.completeBtnText}>Accept Trip</Text>
+                </Pressable>
+              </View>
+            </View>
           ) : (
             <View style={styles.emptyTrip}>
               <Ionicons name="time-outline" size={28} color={COLORS.textDim} />
               <Text style={styles.emptyTripText}>
-                No active trip right now. When the dispatcher assigns a route to{' '}
-                {session?.vehicleId}, it will appear here immediately.
+                {session
+                  ? `No active trip right now. When the dispatcher assigns a route to ${session.vehicleId}, it will appear here immediately.`
+                  : accountSession
+                  ? 'No active trip assigned yet. You can browse your corridor map, trip history, and dispatcher notifications below.'
+                  : 'Waiting for dispatcher trip assignment.'}
               </Text>
+              {!session && onOpenAlertsTab ? (
+                <Pressable style={styles.secondaryBtn} onPress={onOpenAlertsTab}>
+                  <Ionicons name="notifications-outline" size={16} color={COLORS.cyan} />
+                  <Text style={styles.secondaryBtnText}>Check Dispatcher Notifications</Text>
+                </Pressable>
+              ) : null}
             </View>
           )}
         </View>

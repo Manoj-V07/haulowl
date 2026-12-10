@@ -11,7 +11,6 @@ import { VehiclesPage } from '@/pages/VehiclesPage';
 import { VehicleDigitalTwinPage } from '@/pages/VehicleDigitalTwinPage';
 import { DriversPage } from '@/pages/DriversPage';
 import { TripsDispatchPage } from '@/pages/TripsDispatchPage';
-import { AgentCommandPage } from '@/pages/AgentCommandPage';
 import { IncidentsPage } from '@/pages/IncidentsPage';
 import { IncidentDetailPage } from '@/pages/IncidentDetailPage';
 import { RecoveryPage } from '@/pages/RecoveryPage';
@@ -19,7 +18,6 @@ import { SmartStopsPage } from '@/pages/SmartStopsPage';
 import { RouteSafetyPage } from '@/pages/RouteSafetyPage';
 import { AnalyticsPage } from '@/pages/AnalyticsPage';
 import { NotificationsPage } from '@/pages/NotificationsPage';
-import { AuditLogsPage } from '@/pages/AuditLogsPage';
 import { SettingsPage } from '@/pages/SettingsPage';
 import type { UserRole } from '@/types/haulowl';
 
@@ -127,14 +125,6 @@ export function App() {
             }
           />
           <Route
-            path="agents"
-            element={
-              <RequireAuth allowedRoles={['dispatcher']}>
-                <AgentCommandPage />
-              </RequireAuth>
-            }
-          />
-          <Route
             path="incidents"
             element={
               <RequireAuth allowedRoles={['dispatcher']}>
@@ -183,14 +173,6 @@ export function App() {
             }
           />
           <Route path="notifications" element={<NotificationsPage />} />
-          <Route
-            path="audit-logs"
-            element={
-              <RequireAuth allowedRoles={['dispatcher']}>
-                <AuditLogsPage />
-              </RequireAuth>
-            }
-          />
           <Route path="settings" element={<SettingsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

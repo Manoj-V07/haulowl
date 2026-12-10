@@ -7,11 +7,6 @@ import { formatRelativeTime, formatTimestamp } from '@/lib/utils';
 import { SimulatedBadge } from '@/components/shared/StatusBadges';
 import { EmptyState, ErrorState, LoadingSkeleton } from '@/components/shared/States';
 
-/**
- * Driver Sessions & Co-Pilot View.
- * Grounded strictly in actual HaulOwl backend models: DriverSession, preferred_language,
- * mandatory_rest_by, StopCard status, Navigation alerts, and enrolled driver tokens.
- */
 export function DriversPage() {
   const [search, setSearch] = useState('');
 
@@ -21,9 +16,10 @@ export function DriversPage() {
     refetchInterval: 10000,
   });
 
-  const authCfgQuery = useQuery({
-    queryKey: ['auth-config'],
-    queryFn: api.getAuthConfig,
+  const driversQuery = useQuery({
+    queryKey: ['driver-accounts'],
+    queryFn: api.getDriverAccounts,
+    refetchInterval: 5000,
   });
 
   if (vehiclesQuery.isLoading) return <LoadingSkeleton rows={5} />;
@@ -37,7 +33,6 @@ export function DriversPage() {
     );
   }
 
-  const enrolledSet = new Set(authCfgQuery.data?.enrolled_driver_vehicles ?? []);
   const vehicles = (vehiclesQuery.data ?? []).filter((v) => {
     if (!search.trim()) return true;
     const q = search.trim().toLowerCase();
@@ -52,10 +47,10 @@ export function DriversPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-[#F1F5F9]">
-            Driver Sessions &amp; In-Cab Co-Pilot
+            Drivers
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Vehicle-scoped driver sessions, preferred ASR/TTS language, HoS rest windows, and active co-pilot status.
+            View registered drivers, trip offers, and upcoming rest breaks.
           </p>
         </div>
 
@@ -65,21 +60,45 @@ export function DriversPage() {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter by vehicle ID or language..."
+            placeholder="Filter by driver, vehicle ID or language..."
             className="w-full rounded-lg border border-[#202C39] bg-[#111923] py-1.5 pl-8 pr-3 text-xs text-[#F1F5F9] placeholder:text-[#64748B]"
           />
         </div>
       </div>
 
+      <section className="space-y-3">
+        <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Registered Drivers</h2>
+        {driversQuery.isLoading && <LoadingSkeleton rows={2} />}
+        {driversQuery.error && (
+          <ErrorState title="Unable to load registered drivers" error={driversQuery.error} onRetry={() => driversQuery.refetch()} />
+        )}
+        {driversQuery.data?.length === 0 && <p className="text-sm text-[#94A3B8]">Drivers appear here after registering in the mobile app.</p>}
+        {driversQuery.data?.filter((driver) =>
+          [driver.name, driver.username, driver.offer?.vehicle_id].some((value) => value?.toLowerCase().includes(search.trim().toLowerCase()))
+        ).map((driver) => (
+          <article key={driver.username} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#202C39] bg-[#111923] p-4">
+            <div>
+              <h3 className="font-semibold text-[#F1F5F9]">{driver.name}</h3>
+              <p className="text-xs text-[#94A3B8]">@{driver.username}{driver.offer ? ` ? ${driver.offer.vehicle_id} ? ${driver.offer.status === 'PENDING' ? 'Awaiting response' : driver.offer.status === 'ACCEPTED' ? 'Accepted' : 'Declined'}` : ' ? No trip offer'}</p>
+            </div>
+            {driver.offer?.status !== 'PENDING' && (
+              <Link to={`/trips?driver=${encodeURIComponent(driver.username)}`} className="rounded-lg bg-[#C6F64E] px-3 py-2 text-xs font-semibold text-[#080D14]">
+                Assign trip
+              </Link>
+            )}
+          </article>
+        ))}
+      </section>
+
+      <h2 className="font-display text-lg font-bold text-[#F1F5F9]">Driver activity by vehicle</h2>
       {vehicles.length === 0 ? (
         <EmptyState
           title="No active driver sessions"
-          description="Register vehicles and assign routes to manage driver co-pilot sessions."
+          description="Assign a trip to see driver activity for a vehicle."
         />
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {vehicles.map((v) => {
-            const enrolled = enrolledSet.has(v.profile.vehicle_id);
             return (
               <div
                 key={v.profile.vehicle_id}
@@ -102,12 +121,6 @@ export function DriversPage() {
 
                   <div className="mt-3 space-y-1.5 rounded-lg border border-[#202C39] bg-[#0B111B] p-2.5 font-mono-tech text-[11px]">
                     <div className="flex justify-between">
-                      <span className="text-[#64748B]">Token Enrolled</span>
-                      <span className={enrolled ? 'text-[#22C55E]' : 'text-[#94A3B8]'}>
-                        {enrolled ? 'Yes (HAULOWL_DRIVER_TOKENS)' : 'Not configured'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
                       <span className="text-[#64748B]">Active Route</span>
                       <span className="text-[#F1F5F9] truncate max-w-[160px]">
                         {v.route ? v.route.route_id : 'Unassigned'}
@@ -122,7 +135,7 @@ export function DriversPage() {
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#64748B]">Last Telemetry</span>
+                      <span className="text-[#64748B]">Last update</span>
                       <span className="text-[#94A3B8]">
                         {formatRelativeTime(v.telemetry?.last_tick)}
                       </span>
