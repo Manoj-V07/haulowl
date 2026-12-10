@@ -60,8 +60,13 @@ export function useRealtimeStream() {
                 queryClient.invalidateQueries({ queryKey: ['incidents'] });
                 queryClient.invalidateQueries({ queryKey: ['agents'] });
               }
-              if (data.event_type.includes('Telemetry') || data.event_type.includes('Driver')) {
+              if (
+                data.event_type.includes('Telemetry') ||
+                data.event_type.includes('Driver') ||
+                data.event_type.includes('Trip')
+              ) {
                 queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+                queryClient.invalidateQueries({ queryKey: ['vehicle-detail'] });
               }
             }
           } else {

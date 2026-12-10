@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: haulowl-api
+    runtime: docker
+    dockerfilePath: ./infra/Dockerfile.phase5
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: HAULOWL_STORAGE_BACKEND
+        value: sqlite
+      - key: HAULOWL_SQLITE_PATH
+        value: /state/haulowl.db
+      - key: HAULOWL_AUDIT_PATH
+        value: /state/haulowl-audit.db
+      - key: HAULOWL_RESCUE_LOCK_PATH
+        value: /state/haulowl-rescue-locks.db
+      - key: HAULOWL_RESCUE_CHECKPOINT_PATH
+        value: /state/haulowl-rescue-checkpoints.db
+      - key: HAULOWL_ESPEAK_EXECUTABLE
+        value: espeak-ng
+      - key: HAULOWL_DISPATCHER_TOKEN
+        generateValue: true
+      - key: HAULOWL_DRIVER_TOKENS
+        value: "{}"
+      - key: HAULOWL_CORS_ORIGINS
+        value: http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,http://localhost:8081,http://127.0.0.1:8081,http://localhost:19006,http://127.0.0.1:19006
+      - key: HAULOWL_CORS_ORIGIN_REGEX
+        value: https://.*\.vercel\.app

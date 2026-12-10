@@ -452,6 +452,25 @@ export interface SafetyHazard {
   delay_minutes: number;
 }
 
+export type TripStatus = 'ASSIGNED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+
+export interface DriverTrip {
+  trip_id: string;
+  vehicle_id: string;
+  route_id: string;
+  origin_label?: string | null;
+  destination_label?: string | null;
+  driver_notes?: string | null;
+  status: TripStatus;
+  assigned_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  completion_notes?: string | null;
+  pod_reference?: string | null;
+  odometer_km?: number | null;
+  assigned_by?: string;
+}
+
 export interface VehicleOverview {
   profile: VehicleShipmentProfile;
   policy: ResolvedProfilePolicy;
@@ -459,6 +478,8 @@ export interface VehicleOverview {
   telemetry: VehicleTelemetryState | null;
   temperature_history: TemperaturePoint[];
   route: TripRoute | null;
+  active_trip?: DriverTrip | null;
+  recent_trips?: DriverTrip[];
   stop_card: StopCard | null;
   navigation: NavigationView | null;
   open_incidents: (IncidentRecord & { risk: RiskAssessment | null })[];

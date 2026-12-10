@@ -55,3 +55,8 @@ The Phase 5 launcher adds edge telemetry replay, durable webhook failure trackin
 ```bash
 uv run --env-file .env --locked --extra phase1 --extra phase2 --extra phase5 --extra postgres --extra mqtt --extra speech python -m haulowl.phase5.serve
 ```
+
+## Deployment (Render + Vercel)
+
+- **Backend (Render)**: Configured via `render.yaml` using `infra/Dockerfile.phase5` (binds `$PORT`, exposes `/health`, stores SQLite/audit/lock state in `/state`, enables `espeak-ng`, auto-generates `HAULOWL_DISPATCHER_TOKEN`, and allows `https://*.vercel.app` via `HAULOWL_CORS_ORIGIN_REGEX`).
+- **Frontend (Vercel)**: Configured via root `vercel.json` and `frontend/vercel.json` with SPA fallback rewrites. Set `VITE_API_BASE_URL` in Vercel Project Settings to your Render service URL (e.g., `https://haulowl-api.onrender.com`). If you use a custom domain on Vercel, add it to `HAULOWL_CORS_ORIGINS` on Render.

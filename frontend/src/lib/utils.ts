@@ -183,3 +183,41 @@ export function domainLabel(domain: IncidentDomain): string {
 export function powertrainLabel(pt: Powertrain): string {
   return pt === 'BEV' ? 'Battery Electric' : pt;
 }
+
+/**
+ * Formats Indian commercial vehicle registration inputs like "tn66ax4307"
+ * into standard hyphenated format "TN-66-AX-4307".
+ */
+export function formatIndianVehicleReg(raw: string): string {
+  const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!clean) return '';
+  const match = clean.match(/^([A-Z]{1,2})(\d{1,2})?([A-Z]{1,3})?(\d{1,4})?(.*)$/);
+  if (!match) return clean;
+  const parts = [match[1], match[2], match[3], match[4]].filter(Boolean);
+  if (match[5]) parts.push(match[5]);
+  return parts.join('-');
+}
+
+export interface CorridorHub {
+  name: string;
+  latitude: number;
+  longitude: number;
+}
+
+export const CORRIDOR_HUBS: CorridorHub[] = [
+  { name: 'Dindigul', latitude: 10.3673, longitude: 77.9803 },
+  { name: 'Madurai', latitude: 9.9252, longitude: 78.1198 },
+  { name: 'Coimbatore', latitude: 11.0168, longitude: 76.9558 },
+  { name: 'Salem', latitude: 11.6643, longitude: 78.146 },
+  { name: 'Trichy', latitude: 10.7905, longitude: 78.7047 },
+  { name: 'Chennai', latitude: 13.0827, longitude: 80.2707 },
+  { name: 'Karur', latitude: 10.9601, longitude: 78.0766 },
+  { name: 'Erode', latitude: 11.341, longitude: 77.7172 },
+  { name: 'Namakkal', latitude: 11.2189, longitude: 78.1677 },
+  { name: 'Hosur', latitude: 12.7409, longitude: 77.8253 },
+  { name: 'Bengaluru', latitude: 12.9716, longitude: 77.5946 },
+  { name: 'Tirunelveli', latitude: 8.7139, longitude: 77.7567 },
+  { name: 'Thoothukudi', latitude: 8.7642, longitude: 78.1348 },
+  { name: 'Vellore', latitude: 12.9165, longitude: 79.1325 },
+];
+

@@ -106,6 +106,31 @@ class SQLiteIncidentStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_open_incident_vehicle_domain
                     ON incidents (vehicle_id, incident_domain)
                     WHERE status <> 'CLOSED';
+
+                CREATE TABLE IF NOT EXISTS vehicle_routes_cache (
+                    vehicle_id TEXT PRIMARY KEY,
+                    route_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS vehicle_telemetry_cache (
+                    vehicle_id TEXT PRIMARY KEY,
+                    telemetry_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS driver_trips (
+                    trip_id TEXT PRIMARY KEY,
+                    vehicle_id TEXT NOT NULL,
+                    route_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    trip_json TEXT NOT NULL,
+                    assigned_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_driver_trips_vehicle_updated
+                    ON driver_trips (vehicle_id, updated_at DESC);
                 """ + copy_existing + "COMMIT;"
             )
             self._conn.commit()
@@ -370,6 +395,133 @@ class SQLiteIncidentStore:
                 "UPDATE incidents SET status = ? WHERE incident_id = ? AND status <> 'CLOSED'",
                 (status.value, incident_id),
             )
+
+    def save_route_cache(self, vehicle_id: str, route_json: str) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO vehicle_routes_cache (vehicle_id, route_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(vehicle_id) DO UPDATE SET
+                    route_json = excluded.route_json,
+                    updated_at = excluded.updated_at
+                """,
+                (vehicle_id, route_json, now_iso),
+            )
+
+    def list_route_caches(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT vehicle_id, route_json FROM vehicle_routes_cache"
+            ).fetchall()
+        return {r["vehicle_id"]: r["route_json"] for r in rows}
+
+    def save_telemetry_cache(self, vehicle_id: str, telemetry_json: str) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO vehicle_telemetry_cache (vehicle_id, telemetry_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(vehicle_id) DO UPDATE SET
+                    telemetry_json = excluded.telemetry_json,
+                    updated_at = excluded.updated_at
+                """,
+                (vehicle_id, telemetry_json, now_iso),
+            )
+
+    def get_telemetry_cache(self, vehicle_id: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT telemetry_json FROM vehicle_telemetry_cache WHERE vehicle_id = ?",
+                (vehicle_id,),
+            ).fetchone()
+        return row["telemetry_json"] if row else None
+
+    def save_trip(self, trip: dict[str, Any]) -> dict[str, Any]:
+        """Persist or update a driver trip record."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        trip_id = str(trip["trip_id"])
+        vehicle_id = str(trip["vehicle_id"])
+        route_id = str(trip["route_id"])
+        status = str(trip["status"])
+        assigned_at = str(trip.get("assigned_at") or now_iso)
+        payload = json.dumps(trip)
+        with self._lock, self._conn:
+            if status in ("ASSIGNED", "IN_PROGRESS"):
+                existing_active = self._conn.execute(
+                    """
+                    SELECT trip_id, trip_json FROM driver_trips
+                    WHERE vehicle_id = ? AND trip_id <> ? AND status IN ('ASSIGNED', 'IN_PROGRESS')
+                    """,
+                    (vehicle_id, trip_id),
+                ).fetchall()
+                for row in existing_active:
+                    old = json.loads(row["trip_json"])
+                    old["status"] = "CANCELLED"
+                    old["cancelled_at"] = now_iso
+                    self._conn.execute(
+                        """
+                        UPDATE driver_trips
+                        SET status = 'CANCELLED', trip_json = ?, updated_at = ?
+                        WHERE trip_id = ?
+                        """,
+                        (json.dumps(old), now_iso, row["trip_id"]),
+                    )
+            self._conn.execute(
+                """
+                INSERT INTO driver_trips (trip_id, vehicle_id, route_id, status, trip_json, assigned_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trip_id) DO UPDATE SET
+                    route_id = excluded.route_id,
+                    status = excluded.status,
+                    trip_json = excluded.trip_json,
+                    updated_at = excluded.updated_at
+                """,
+                (trip_id, vehicle_id, route_id, status, payload, assigned_at, now_iso),
+            )
+        return trip
+
+    def get_active_trip(self, vehicle_id: str) -> Optional[dict[str, Any]]:
+        """Return the active (ASSIGNED or IN_PROGRESS) trip for a vehicle, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT trip_json FROM driver_trips
+                WHERE vehicle_id = ? AND status IN ('ASSIGNED', 'IN_PROGRESS')
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (vehicle_id,),
+            ).fetchone()
+        return json.loads(row["trip_json"]) if row else None
+
+    def list_trips(
+        self, vehicle_id: Optional[str] = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """List recent trips, optionally filtered by vehicle_id."""
+        with self._lock:
+            if vehicle_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT trip_json FROM driver_trips
+                    WHERE vehicle_id = ?
+                    ORDER BY assigned_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (vehicle_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT trip_json FROM driver_trips
+                    ORDER BY assigned_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        return [json.loads(r["trip_json"]) for r in rows]
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> IncidentRecord:

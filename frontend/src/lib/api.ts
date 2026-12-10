@@ -4,6 +4,8 @@ import type {
   AuditLogsResponse,
   CorridorPOI,
   DispatcherOverview,
+  DriverTrip,
+  GeoLocation,
   IncidentDetailResponse,
   IncidentListItem,
   NavigationView,
@@ -18,6 +20,22 @@ import type {
   VehicleOverview,
   VehicleShipmentProfile,
 } from '@/types/haulowl';
+
+const rawApiBase = (
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_BACKEND_URL ||
+  ''
+).trim();
+
+export const API_BASE_URL = rawApiBase.replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) {
+    return path;
+  }
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -44,7 +62,7 @@ async function request<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(resolveApiUrl(path), { ...options, headers });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -210,7 +228,7 @@ export const api = {
 
   fetchSpeechBlob: async (path: string, token?: string): Promise<string> => {
     const authToken = token ?? useAuthStore.getState().token;
-    const res = await fetch(path, {
+    const res = await fetch(resolveApiUrl(path), {
       headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
     });
     if (!res.ok) {
@@ -219,6 +237,42 @@ export const api = {
     const blob = await res.blob();
     return URL.createObjectURL(blob);
   },
+
+  // Dispatcher Route Assignment (Origin -> Destination road-snapped)
+  assignDispatcherRoute: (
+    vehicleId: string,
+    body: {
+      route_id: string;
+      origin: GeoLocation;
+      destination: GeoLocation;
+      waypoints?: GeoLocation[];
+      full_range_km?: number | null;
+      tank_capacity_liters?: number | null;
+      battery_capacity_kwh?: number | null;
+      max_detour_km?: number;
+      minimum_rest_minutes?: number;
+      origin_label?: string;
+      destination_label?: string;
+      driver_notes?: string;
+    }
+  ) =>
+    request<{ route: TripRoute; routing_provider: string; trip: DriverTrip }>(
+      `/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/route`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    ),
+
+  issueDriverToken: (vehicleId: string, token?: string) =>
+    request<{ vehicle_id: string; driver_token: string }>(
+      `/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/driver-token`,
+      { method: 'POST', body: JSON.stringify(token ? { token } : {}) }
+    ),
+
+  // Road-snapped polyline routing
+  snapRouteToRoads: (waypoints: GeoLocation[]) =>
+    request<{ provider: string; polyline: GeoLocation[] }>('/api/routing/snap', {
+      method: 'POST',
+      body: JSON.stringify({ waypoints }),
+    }),
 
   // Simulation
   runSimulation: (body: {
@@ -233,7 +287,16 @@ export const api = {
 };
 
 export function createWebSocketUrl(path: string, token: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const sep = normalized.includes('?') ? '&' : '?';
+
+  if (API_BASE_URL) {
+    const base = new URL(API_BASE_URL);
+    const wsProtocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+    const basePath = base.pathname.replace(/\/+$/, '');
+    return `${wsProtocol}//${base.host}${basePath}${normalized}${sep}token=${encodeURIComponent(token)}`;
+  }
+
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const sep = path.includes('?') ? '&' : '?';
-  return `${protocol}//${window.location.host}${path}${sep}token=${encodeURIComponent(token)}`;
+  return `${protocol}//${window.location.host}${normalized}${sep}token=${encodeURIComponent(token)}`;
 }

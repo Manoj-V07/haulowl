@@ -4,22 +4,26 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { AlertTriangle, Calendar, Plus, Route as RouteIcon, X } from 'lucide-react';
+import { AlertTriangle, Calendar, CheckCircle2, KeyRound, MapPin, Plus, Route as RouteIcon, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import {
+  CORRIDOR_HUBS,
   cn,
+  formatIndianVehicleReg,
   formatRelativeTime,
   formatTimestamp,
   routeTotalKm,
 } from '@/lib/utils';
 import { SimulatedBadge } from '@/components/shared/StatusBadges';
 import { EmptyState, ErrorState, LoadingSkeleton } from '@/components/shared/States';
-import type { BodyType, CargoCategory, Powertrain } from '@/types/haulowl';
+import type { BodyType, CargoCategory, GeoLocation, Powertrain, VehicleOverview } from '@/types/haulowl';
 
 const tripSchema = z
   .object({
-    vehicle_id: z.string().min(1, 'Vehicle ID is required'),
+    vehicle_id: z
+      .string()
+      .min(4, 'Enter a valid truck number (e.g. TN-66-AX-4307)'),
     profile_id: z.string().min(1, 'Profile ID is required'),
     body_type: z.enum(['DRY_VAN', 'REEFER', 'FLATBED', 'TANKER', 'CONTAINER_CHASSIS', 'TIPPER']),
     powertrain: z.enum(['DIESEL', 'BEV', 'CNG', 'LNG', 'HYBRID', 'HYDROGEN']),
@@ -45,6 +49,12 @@ const tripSchema = z
     min_range_reserve_km: z.coerce.number().min(0),
     min_soc_reserve_pct: z.coerce.number().min(0).max(50).optional(),
     preferred_language: z.enum(['ta', 'en']),
+    origin_hub: z.string().min(1),
+    destination_hub: z.string().min(1),
+    origin_lat: z.coerce.number().min(-90).max(90),
+    origin_lng: z.coerce.number().min(-180).max(180),
+    dest_lat: z.coerce.number().min(-90).max(90),
+    dest_lng: z.coerce.number().min(-180).max(180),
   })
   .refine(
     (v) =>
@@ -65,6 +75,22 @@ export function TripsDispatchPage() {
   const [viewMode, setViewMode] = useState<'timeline' | 'table'>('timeline');
   const [createOpen, setCreateOpen] = useState(false);
 
+  // Separate route assignment modal for existing trucks
+  const [routeEditVehicle, setRouteEditVehicle] = useState<VehicleOverview | null>(null);
+  const [editOriginHub, setEditOriginHub] = useState('Dindigul');
+  const [editDestHub, setEditDestHub] = useState('Madurai');
+  const [editOriginCoord, setEditOriginCoord] = useState<GeoLocation>({
+    latitude: 10.3673,
+    longitude: 77.9803,
+  });
+  const [editDestCoord, setEditDestCoord] = useState<GeoLocation>({
+    latitude: 9.9252,
+    longitude: 78.1198,
+  });
+  const [editDriverNotes, setEditDriverNotes] = useState('');
+  const [savingRoute, setSavingRoute] = useState(false);
+  const [driverTokenModal, setDriverTokenModal] = useState<{ vehicleId: string; token: string } | null>(null);
+
   const vehiclesQuery = useQuery({
     queryKey: ['vehicles'],
     queryFn: api.getVehicles,
@@ -75,6 +101,7 @@ export function TripsDispatchPage() {
     register,
     handleSubmit,
     watch,
+    setValue,
     reset,
     formState: { errors, isSubmitting },
   } = useForm<TripFormValues>({
@@ -96,21 +123,58 @@ export function TripsDispatchPage() {
       min_range_reserve_km: 30,
       min_soc_reserve_pct: 15,
       preferred_language: 'ta',
+      origin_hub: 'Dindigul',
+      destination_hub: 'Madurai',
+      origin_lat: 10.3673,
+      origin_lng: 77.9803,
+      dest_lat: 9.9252,
+      dest_lng: 78.1198,
     },
   });
 
   const watchBody = watch('body_type');
   const watchPowertrain = watch('powertrain');
   const watchCargo = watch('cargo_category');
+  const watchOriginHub = watch('origin_hub');
+  const watchDestHub = watch('destination_hub');
   const needsThermal =
     watchBody === 'REEFER' || ['FROZEN_FOOD', 'CHILLED_FOOD', 'PHARMA'].includes(watchCargo);
 
+  const handleHubChange = (kind: 'origin' | 'destination', hubName: string) => {
+    const hub = CORRIDOR_HUBS.find((h) => h.name === hubName);
+    if (kind === 'origin') {
+      setValue('origin_hub', hubName);
+      if (hub) {
+        setValue('origin_lat', hub.latitude);
+        setValue('origin_lng', hub.longitude);
+      }
+    } else {
+      setValue('destination_hub', hubName);
+      if (hub) {
+        setValue('dest_lat', hub.latitude);
+        setValue('dest_lng', hub.longitude);
+      }
+    }
+  };
+
   const onCreateSubmit = async (vals: TripFormValues) => {
+    const formattedVehicleId = formatIndianVehicleReg(vals.vehicle_id);
+    if (
+      vals.origin_lat === vals.dest_lat &&
+      vals.origin_lng === vals.dest_lng
+    ) {
+      toast.error('Origin and Destination cannot be the exact same coordinates');
+      return;
+    }
+
     const deadline = new Date(Date.now() + vals.delivery_hours_from_now * 3600 * 1000).toISOString();
+    const originPoint: GeoLocation = { latitude: vals.origin_lat, longitude: vals.origin_lng };
+    const destPoint: GeoLocation = { latitude: vals.dest_lat, longitude: vals.dest_lng };
+
     try {
-      await api.registerProfile(vals.vehicle_id.trim(), {
+      await api.registerProfile(formattedVehicleId, {
         profile_id: vals.profile_id.trim(),
-        vehicle_id: vals.vehicle_id.trim(),
+        vehicle_id: formattedVehicleId,
         body_type: vals.body_type as BodyType,
         powertrain: vals.powertrain as Powertrain,
         cargo: {
@@ -138,13 +202,104 @@ export function TripsDispatchPage() {
         preferred_language: vals.preferred_language,
         has_cargo_sensors: needsThermal,
       });
-      toast.success(`Registered shipment profile for ${vals.vehicle_id}`);
+
+      const originTag = vals.origin_hub.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const destTag = vals.destination_hub.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      await api.assignDispatcherRoute(formattedVehicleId, {
+        route_id: `${originTag}-${destTag}-${formattedVehicleId}`,
+        origin: originPoint,
+        destination: destPoint,
+        full_range_km: vals.powertrain === 'BEV' ? 300 : 450,
+        tank_capacity_liters: vals.powertrain === 'DIESEL' ? 180 : null,
+        battery_capacity_kwh: vals.powertrain === 'BEV' ? 240 : null,
+        origin_label: vals.origin_hub,
+        destination_label: vals.destination_hub,
+      });
+
+      // Seed initial GPS position at Origin so truck appears immediately on Live Fleet Radar
+      try {
+        await api.sendTelemetry({
+          vehicle_id: formattedVehicleId,
+          timestamp: new Date().toISOString(),
+          location: {
+            latitude: originPoint.latitude,
+            longitude: originPoint.longitude,
+            speed_kmh: 0,
+            heading_deg: 180,
+          },
+          ignition_on: true,
+          fuel_level_liters: vals.powertrain === 'DIESEL' ? 140 : undefined,
+          battery_soc_pct: vals.powertrain === 'BEV' ? 88 : undefined,
+          estimated_range_km: vals.powertrain === 'BEV' ? 265 : 410,
+          cargo_temp_c: needsThermal ? (vals.min_temp_c ?? -20) : undefined,
+        });
+      } catch {
+        // Route polyline[0] still places the truck on the map if separate fleet ingest token is enforced
+      }
+
+      toast.success(`Dispatched ${formattedVehicleId} (${vals.origin_hub} → ${vals.destination_hub})`);
       setCreateOpen(false);
       reset();
       queryClient.invalidateQueries({ queryKey: ['vehicles'] });
       queryClient.invalidateQueries({ queryKey: ['dispatcher-overview'] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to register trip profile');
+    }
+  };
+
+  const openRouteEditor = (v: VehicleOverview) => {
+    setRouteEditVehicle(v);
+    const gps = v.telemetry?.gps ?? v.route?.polyline[0];
+    if (gps) {
+      setEditOriginHub('Custom');
+      setEditOriginCoord({ latitude: Number(gps.latitude.toFixed(5)), longitude: Number(gps.longitude.toFixed(5)) });
+    } else {
+      setEditOriginHub('Dindigul');
+      setEditOriginCoord({ latitude: 10.3673, longitude: 77.9803 });
+    }
+    const end = v.route?.polyline[v.route.polyline.length - 1];
+    if (end) {
+      setEditDestHub('Custom');
+      setEditDestCoord({ latitude: Number(end.latitude.toFixed(5)), longitude: Number(end.longitude.toFixed(5)) });
+    } else {
+      setEditDestHub('Madurai');
+      setEditDestCoord({ latitude: 9.9252, longitude: 78.1198 });
+    }
+  };
+
+  const handleSaveRouteEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!routeEditVehicle) return;
+    if (
+      editOriginCoord.latitude === editDestCoord.latitude &&
+      editOriginCoord.longitude === editDestCoord.longitude
+    ) {
+      toast.error('Origin and Destination coordinates must differ');
+      return;
+    }
+    setSavingRoute(true);
+    try {
+      const vid = routeEditVehicle.profile.vehicle_id;
+      const oTag = editOriginHub.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'ORIG';
+      const dTag = editDestHub.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'DEST';
+      await api.assignDispatcherRoute(vid, {
+        route_id: `${oTag}-${dTag}-${vid}`,
+        origin: editOriginCoord,
+        destination: editDestCoord,
+        full_range_km: routeEditVehicle.profile.powertrain === 'BEV' ? 300 : 450,
+        origin_label: editOriginHub,
+        destination_label: editDestHub,
+        driver_notes: editDriverNotes.trim() || undefined,
+      });
+      toast.success(`Assigned trip for ${vid} (${editOriginHub} → ${editDestHub})`);
+      setRouteEditVehicle(null);
+      setEditDriverNotes('');
+      queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+      queryClient.invalidateQueries({ queryKey: ['dispatcher-overview'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update route');
+    } finally {
+      setSavingRoute(false);
     }
   };
 
@@ -184,7 +339,7 @@ export function TripsDispatchPage() {
             Trips &amp; Dispatch Schedule
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Active vehicle shipment profiles, route progress, delivery SLA deadlines, and incident delays.
+            Active vehicle shipment profiles, route destinations, delivery SLA deadlines, and incident delays.
           </p>
         </div>
 
@@ -218,7 +373,7 @@ export function TripsDispatchPage() {
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#C6F64E] px-3.5 py-2 text-xs font-semibold text-[#080D14] hover:bg-[#C6F64E]/90"
           >
             <Plus className="h-3.5 w-3.5" />
-            Register Profile
+            New Trip / Profile
           </button>
         </div>
       </div>
@@ -226,10 +381,9 @@ export function TripsDispatchPage() {
       {vehicles.length === 0 ? (
         <EmptyState
           title="No active trips or shipment profiles"
-          description="Register a VehicleShipmentProfile or run the corridor simulation to populate the dispatch timeline."
+          description="Register a VehicleShipmentProfile and route destination or run the corridor simulation."
         />
       ) : viewMode === 'timeline' ? (
-        /* Maestro-inspired Horizontal Gantt Schedule */
         <div className="rounded-[10px] border border-[#202C39] bg-[#111923] p-4 space-y-3">
           <div className="flex items-center justify-between border-b border-[#202C39] pb-2.5">
             <div className="flex items-center gap-2">
@@ -272,7 +426,7 @@ export function TripsDispatchPage() {
                   </p>
                 </div>
 
-                <div className="col-span-12 md:col-span-6">
+                <div className="col-span-12 md:col-span-5">
                   <div className="relative h-7 w-full overflow-hidden rounded-md border border-[#202C39] bg-[#111923]">
                     <div
                       className={cn(
@@ -294,10 +448,19 @@ export function TripsDispatchPage() {
                   </div>
                 </div>
 
-                <div className="col-span-12 md:col-span-3 flex items-center justify-between md:justify-end gap-3 font-mono-tech text-[11px]">
+                <div className="col-span-12 md:col-span-4 flex flex-wrap items-center justify-between md:justify-end gap-2 font-mono-tech text-[11px]">
                   <span className="text-[#94A3B8]">
                     {totalKm > 0 ? `${progKm.toFixed(0)}/${totalKm.toFixed(0)} km` : 'No route'}
                   </span>
+                  {v.active_trip ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-[#00C8F5]/15 px-2 py-0.5 text-[10px] text-[#00C8F5]">
+                      {v.active_trip.status}
+                    </span>
+                  ) : v.recent_trips?.[0]?.status === 'COMPLETED' ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-[#22C55E]/15 px-2 py-0.5 text-[10px] text-[#22C55E]">
+                      <CheckCircle2 className="h-3 w-3" /> COMPLETED
+                    </span>
+                  ) : null}
                   {delayed ? (
                     <span className="inline-flex items-center gap-1 rounded bg-[#EF4444]/15 px-2 py-0.5 text-[10px] text-[#EF4444]">
                       <AlertTriangle className="h-3 w-3" /> DELAY RISK
@@ -307,6 +470,30 @@ export function TripsDispatchPage() {
                       Due {formatRelativeTime(v.profile.delivery_deadline)}
                     </span>
                   )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const res = await api.issueDriverToken(v.profile.vehicle_id);
+                        setDriverTokenModal({ vehicleId: res.vehicle_id, token: res.driver_token });
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to issue driver token');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#202C39] bg-[#16212D] px-2 py-1 text-[10px] text-[#C6F64E] hover:border-[#C6F64E]/50"
+                    title="Get Driver Mobile App Token"
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    Driver Key
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openRouteEditor(v)}
+                    className="inline-flex items-center gap-1 rounded border border-[#202C39] bg-[#16212D] px-2 py-1 text-[10px] text-[#F1F5F9] hover:border-[#00C8F5]/50"
+                  >
+                    <MapPin className="h-3 w-3 text-[#00C8F5]" />
+                    Assign Trip
+                  </button>
                 </div>
               </div>
             ))}
@@ -322,6 +509,7 @@ export function TripsDispatchPage() {
                 <th className="px-4 py-3">Cargo</th>
                 <th className="px-4 py-3">Delivery Deadline</th>
                 <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#202C39]">
@@ -346,6 +534,15 @@ export function TripsDispatchPage() {
                     {formatTimestamp(v.profile.delivery_deadline)}
                   </td>
                   <td className="px-4 py-3 font-mono-tech text-[11px]">
+                    {v.active_trip ? (
+                      <span className="mr-2 rounded bg-[#00C8F5]/15 px-1.5 py-0.5 text-[10px] text-[#00C8F5]">
+                        {v.active_trip.status}
+                      </span>
+                    ) : v.recent_trips?.[0]?.status === 'COMPLETED' ? (
+                      <span className="mr-2 rounded bg-[#22C55E]/15 px-1.5 py-0.5 text-[10px] text-[#22C55E]">
+                        COMPLETED{v.recent_trips[0].pod_reference ? ` · ${v.recent_trips[0].pod_reference}` : ''}
+                      </span>
+                    ) : null}
                     {delayed ? (
                       <span className="text-[#EF4444]">
                         {v.open_incidents.length} Open Incident(s)
@@ -354,6 +551,15 @@ export function TripsDispatchPage() {
                       <span className="text-[#22C55E]">On Schedule</span>
                     )}
                   </td>
+                  <td className="px-4 py-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => openRouteEditor(v)}
+                      className="rounded border border-[#202C39] bg-[#16212D] px-2.5 py-1 text-[11px] text-[#F1F5F9] hover:border-[#00C8F5]/50"
+                    >
+                      Set Destination
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -361,18 +567,18 @@ export function TripsDispatchPage() {
         </div>
       )}
 
-      {/* Register Profile Modal (Strictly mapped to VehicleShipmentProfile schema) */}
+      {/* New Trip / Register Profile Modal */}
       {createOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 overflow-y-auto">
           <form
             onSubmit={handleSubmit(onCreateSubmit)}
-            className="w-full max-w-2xl rounded-[10px] border border-[#202C39] bg-[#111923] p-5 shadow-2xl space-y-4"
+            className="w-full max-w-2xl rounded-[10px] border border-[#202C39] bg-[#111923] p-5 shadow-2xl space-y-4 my-auto"
           >
             <div className="flex items-center justify-between border-b border-[#202C39] pb-3">
               <div className="flex items-center gap-2">
                 <RouteIcon className="h-4 w-4 text-[#C6F64E]" />
                 <h2 className="font-display text-base font-bold text-[#F1F5F9]">
-                  Register Vehicle Shipment Profile
+                  New Trip &amp; Vehicle Shipment Profile
                 </h2>
               </div>
               <button
@@ -387,11 +593,16 @@ export function TripsDispatchPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
                 <label className="mb-1 block font-mono-tech text-[10px] text-[#94A3B8]">
-                  VEHICLE ID
+                  TRUCK NUMBER (AUTO-FORMATS TO TN-66-AX-4307)
                 </label>
                 <input
-                  {...register('vehicle_id')}
-                  placeholder="TN-57-DV-1099"
+                  {...register('vehicle_id', {
+                    onChange: (e) => {
+                      const formatted = formatIndianVehicleReg(e.target.value);
+                      setValue('vehicle_id', formatted, { shouldValidate: true });
+                    },
+                  })}
+                  placeholder="TN-66-AX-4307 (type tn66ax4307)"
                   className="w-full rounded-lg border border-[#202C39] bg-[#0B111B] px-3 py-2 font-mono-tech text-[#F1F5F9]"
                 />
                 {errors.vehicle_id && (
@@ -406,6 +617,75 @@ export function TripsDispatchPage() {
                   {...register('profile_id')}
                   className="w-full rounded-lg border border-[#202C39] bg-[#0B111B] px-3 py-2 font-mono-tech text-[#F1F5F9]"
                 />
+              </div>
+
+              {/* Origin & Destination Selection */}
+              <div className="rounded-lg border border-[#202C39] bg-[#0B111B] p-2.5 space-y-2">
+                <label className="block font-mono-tech text-[10px] text-[#00C8F5]">
+                  TRIP ORIGIN
+                </label>
+                <select
+                  value={watchOriginHub}
+                  onChange={(e) => handleHubChange('origin', e.target.value)}
+                  className="w-full rounded-lg border border-[#202C39] bg-[#111923] px-2.5 py-1.5 text-[#F1F5F9]"
+                >
+                  {CORRIDOR_HUBS.map((hub) => (
+                    <option key={hub.name} value={hub.name}>
+                      {hub.name}
+                    </option>
+                  ))}
+                  <option value="Custom">Custom Coordinates</option>
+                </select>
+                <div className="grid grid-cols-2 gap-1.5 font-mono-tech text-[11px]">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    {...register('origin_lat')}
+                    placeholder="Lat"
+                    className="rounded border border-[#202C39] bg-[#111923] px-2 py-1 text-[#F1F5F9]"
+                  />
+                  <input
+                    type="number"
+                    step="0.0001"
+                    {...register('origin_lng')}
+                    placeholder="Lng"
+                    className="rounded border border-[#202C39] bg-[#111923] px-2 py-1 text-[#F1F5F9]"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[#202C39] bg-[#0B111B] p-2.5 space-y-2">
+                <label className="block font-mono-tech text-[10px] text-[#C6F64E]">
+                  TRIP DESTINATION
+                </label>
+                <select
+                  value={watchDestHub}
+                  onChange={(e) => handleHubChange('destination', e.target.value)}
+                  className="w-full rounded-lg border border-[#202C39] bg-[#111923] px-2.5 py-1.5 text-[#F1F5F9]"
+                >
+                  {CORRIDOR_HUBS.map((hub) => (
+                    <option key={hub.name} value={hub.name}>
+                      {hub.name}
+                    </option>
+                  ))}
+                  <option value="Custom">Custom Coordinates</option>
+                </select>
+                <div className="grid grid-cols-2 gap-1.5 font-mono-tech text-[11px]">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    {...register('dest_lat')}
+                    placeholder="Lat"
+                    className="rounded border border-[#202C39] bg-[#111923] px-2 py-1 text-[#F1F5F9]"
+                  />
+                  <input
+                    type="number"
+                    step="0.0001"
+                    {...register('dest_lng')}
+                    placeholder="Lng"
+                    className="rounded border border-[#202C39] bg-[#111923] px-2 py-1 text-[#F1F5F9]"
+                  />
+                </div>
               </div>
 
               <div>
@@ -538,10 +818,209 @@ export function TripsDispatchPage() {
                 disabled={isSubmitting}
                 className="rounded-lg bg-[#C6F64E] px-4 py-2 text-xs font-semibold text-[#080D14] disabled:opacity-50"
               >
-                {isSubmitting ? 'Saving...' : 'Save Shipment Profile'}
+                {isSubmitting ? 'Dispatching...' : 'Dispatch Trip & Route'}
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Set / Update Route Destination Modal for Existing Trucks */}
+      {routeEditVehicle && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <form
+            onSubmit={handleSaveRouteEdit}
+            className="w-full max-w-md rounded-[10px] border border-[#202C39] bg-[#111923] p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-[#202C39] pb-2.5">
+              <div>
+                <h3 className="font-display text-sm font-bold text-[#F1F5F9]">
+                  Set Trip Origin &amp; Destination
+                </h3>
+                <p className="font-mono-tech text-[11px] text-[#00C8F5]">
+                  {routeEditVehicle.profile.vehicle_id}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRouteEditVehicle(null)}
+                className="text-[#64748B] hover:text-[#F1F5F9]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="space-y-1.5">
+                <label className="block font-mono-tech text-[10px] text-[#00C8F5]">
+                  ORIGIN HUB
+                </label>
+                <select
+                  value={editOriginHub}
+                  onChange={(e) => {
+                    const name = e.target.value;
+                    setEditOriginHub(name);
+                    const hub = CORRIDOR_HUBS.find((h) => h.name === name);
+                    if (hub) setEditOriginCoord({ latitude: hub.latitude, longitude: hub.longitude });
+                  }}
+                  className="w-full rounded-lg border border-[#202C39] bg-[#0B111B] px-3 py-2 text-[#F1F5F9]"
+                >
+                  {CORRIDOR_HUBS.map((h) => (
+                    <option key={h.name} value={h.name}>
+                      {h.name}
+                    </option>
+                  ))}
+                  <option value="Custom">Current GPS / Custom</option>
+                </select>
+                <div className="grid grid-cols-2 gap-2 font-mono-tech text-[11px]">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={editOriginCoord.latitude}
+                    onChange={(e) =>
+                      setEditOriginCoord((c) => ({ ...c, latitude: Number(e.target.value) }))
+                    }
+                    className="rounded border border-[#202C39] bg-[#0B111B] px-2 py-1 text-[#F1F5F9]"
+                  />
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={editOriginCoord.longitude}
+                    onChange={(e) =>
+                      setEditOriginCoord((c) => ({ ...c, longitude: Number(e.target.value) }))
+                    }
+                    className="rounded border border-[#202C39] bg-[#0B111B] px-2 py-1 text-[#F1F5F9]"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block font-mono-tech text-[10px] text-[#C6F64E]">
+                  DESTINATION HUB
+                </label>
+                <select
+                  value={editDestHub}
+                  onChange={(e) => {
+                    const name = e.target.value;
+                    setEditDestHub(name);
+                    const hub = CORRIDOR_HUBS.find((h) => h.name === name);
+                    if (hub) setEditDestCoord({ latitude: hub.latitude, longitude: hub.longitude });
+                  }}
+                  className="w-full rounded-lg border border-[#202C39] bg-[#0B111B] px-3 py-2 text-[#F1F5F9]"
+                >
+                  {CORRIDOR_HUBS.map((h) => (
+                    <option key={h.name} value={h.name}>
+                      {h.name}
+                    </option>
+                  ))}
+                  <option value="Custom">Custom Coordinates</option>
+                </select>
+                <div className="grid grid-cols-2 gap-2 font-mono-tech text-[11px]">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={editDestCoord.latitude}
+                    onChange={(e) =>
+                      setEditDestCoord((c) => ({ ...c, latitude: Number(e.target.value) }))
+                    }
+                    className="rounded border border-[#202C39] bg-[#0B111B] px-2 py-1 text-[#F1F5F9]"
+                  />
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={editDestCoord.longitude}
+                    onChange={(e) =>
+                      setEditDestCoord((c) => ({ ...c, longitude: Number(e.target.value) }))
+                    }
+                    className="rounded border border-[#202C39] bg-[#0B111B] px-2 py-1 text-[#F1F5F9]"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block font-mono-tech text-[10px] text-[#94A3B8]">
+                  DRIVER INSTRUCTIONS (OPTIONAL)
+                </label>
+                <textarea
+                  rows={2}
+                  value={editDriverNotes}
+                  onChange={(e) => setEditDriverNotes(e.target.value)}
+                  placeholder="Gate pass code, dock number, or special cargo handling note..."
+                  className="w-full rounded-lg border border-[#202C39] bg-[#0B111B] px-3 py-2 text-xs text-[#F1F5F9] placeholder:text-[#64748B]"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-[#202C39] pt-3">
+              <button
+                type="button"
+                onClick={() => setRouteEditVehicle(null)}
+                className="rounded-lg border border-[#202C39] bg-[#16212D] px-3 py-1.5 text-xs text-[#94A3B8]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingRoute}
+                className="rounded-lg bg-[#00C8F5] px-4 py-1.5 text-xs font-semibold text-[#080D14] disabled:opacity-50"
+              >
+                {savingRoute ? 'Calculating Road Route...' : 'Save Road Route'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {/* Driver Mobile App Token Modal */}
+      {driverTokenModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-md rounded-[10px] border border-[#202C39] bg-[#111923] p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between border-b border-[#202C39] pb-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#C6F64E]" />
+                <h3 className="font-display text-sm font-bold text-[#F1F5F9]">
+                  Driver Mobile App Credentials
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDriverTokenModal(null)}
+                className="text-[#64748B] hover:text-[#F1F5F9]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#94A3B8]">
+              Use these credentials in the HaulOwl Driver React Native mobile app to connect to this truck.
+            </p>
+            <div className="space-y-2 rounded-lg border border-[#202C39] bg-[#0B111B] p-3 font-mono-tech text-xs">
+              <div>
+                <span className="text-[10px] text-[#64748B]">VEHICLE ID</span>
+                <p className="font-bold text-[#00C8F5]">{driverTokenModal.vehicleId}</p>
+              </div>
+              <div>
+                <span className="text-[10px] text-[#64748B]">DRIVER TOKEN</span>
+                <p className="break-all font-bold text-[#C6F64E]">{driverTokenModal.token}</p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(driverTokenModal.token);
+                  toast.success('Driver token copied');
+                }}
+                className="rounded-lg bg-[#C6F64E] px-3.5 py-1.5 text-xs font-semibold text-[#080D14]"
+              >
+                Copy Token
+              </button>
+              <button
+                type="button"
+                onClick={() => setDriverTokenModal(null)}
+                className="rounded-lg border border-[#202C39] bg-[#16212D] px-3.5 py-1.5 text-xs text-[#94A3B8]"
+              >
+                Done
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

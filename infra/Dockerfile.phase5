@@ -13,4 +13,4 @@ RUN uv sync --locked --extra phase1 --extra phase2 --extra phase5 --extra postgr
     && mkdir /state && chown haulowl:haulowl /state
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 USER haulowl
-CMD ["uvicorn", "haulowl.phase5.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec uvicorn haulowl.phase5.api:create_app --factory --host 0.0.0.0 --port ${PORT:-8000}"]

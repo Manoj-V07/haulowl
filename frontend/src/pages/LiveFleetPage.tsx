@@ -1,14 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
   BatteryCharging,
+  Clock,
   ExternalLink,
   Filter,
   Fuel,
+  KeyRound,
+  MapPin,
   Navigation,
+  Route as RouteIcon,
   Search,
   Thermometer,
   X,
@@ -18,6 +22,7 @@ import {
   cn,
   formatRelativeTime,
   haversineKm,
+  routeTotalKm,
   vehicleOperationalStatus,
 } from '@/lib/utils';
 import { FleetMap } from '@/components/shared/FleetMap';
@@ -55,15 +60,21 @@ export function LiveFleetPage() {
   const vehicles = vehiclesQuery.data ?? [];
   const resources = resourcesQuery.data;
 
-  useEffect(() => {
-    if (!selectedVehicleId && vehicles.length > 0) {
-      setSelectedVehicleId(vehicles[0].profile.vehicle_id);
-    }
-  }, [vehicles, selectedVehicleId]);
-
   const selectedVehicle = useMemo(
     () => vehicles.find((v) => v.profile.vehicle_id === selectedVehicleId) ?? null,
     [vehicles, selectedVehicleId]
+  );
+
+  const selectedWaypoints = useMemo(() => {
+    if (!selectedVehicle) return [];
+    const navWps = selectedVehicle.navigation?.waypoints ?? [];
+    if (navWps.length > 0) return navWps;
+    return selectedVehicle.stop_card?.plan.waypoints ?? [];
+  }, [selectedVehicle]);
+
+  const selectedRouteKm = useMemo(
+    () => routeTotalKm(selectedVehicle?.route?.polyline),
+    [selectedVehicle]
   );
 
   const anchorPoint = selectedVehicle?.telemetry?.gps ?? selectedVehicle?.route?.polyline[0] ?? null;
@@ -99,11 +110,6 @@ export function LiveFleetPage() {
         return true;
       });
   }, [vehicles, anchorPoint, search, powertrainFilter, bodyFilter, onlyAvailable, maxDistanceKm]);
-
-  const allOpenIncidents = useMemo(
-    () => vehicles.flatMap((v) => v.open_incidents),
-    [vehicles]
-  );
 
   if (vehiclesQuery.isLoading) {
     return <LoadingSkeleton rows={6} />;
@@ -216,7 +222,11 @@ export function LiveFleetPage() {
                 <button
                   key={v.profile.vehicle_id}
                   type="button"
-                  onClick={() => setSelectedVehicleId(v.profile.vehicle_id)}
+                  onClick={() =>
+                    setSelectedVehicleId((cur) =>
+                      cur === v.profile.vehicle_id ? null : v.profile.vehicle_id
+                    )
+                  }
                   className={cn(
                     'flex w-full items-center justify-between gap-2.5 rounded-lg border p-2.5 text-left transition',
                     selected
@@ -269,26 +279,36 @@ export function LiveFleetPage() {
           vehicles={filteredVehicles.map((item) => item.vehicle)}
           selectedVehicleId={selectedVehicleId}
           onSelectVehicle={setSelectedVehicleId}
-          incidents={allOpenIncidents}
+          onlySelectedRoute
+          waypoints={selectedWaypoints}
+          incidents={selectedVehicle ? selectedVehicle.open_incidents : []}
           onSelectIncident={(id) => navigate(`/incidents/${encodeURIComponent(id)}`)}
-          pois={resources?.pois ?? []}
-          hazards={resources?.hazards ?? []}
-          resources={resources?.providers ?? []}
+          pois={selectedVehicle ? resources?.pois ?? [] : []}
+          hazards={selectedVehicle ? resources?.hazards ?? [] : []}
+          resources={selectedVehicle ? resources?.providers ?? [] : []}
+          initialStyle="road-detail"
+          showSpeedometer
           className="h-full w-full"
         >
-          {/* Floating Contextual Popup (EnRoute style) */}
+          {!selectedVehicle && filteredVehicles.length > 0 && (
+            <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-10 rounded-full border border-[#202C39] bg-[#111923]/95 px-3.5 py-1.5 font-mono-tech text-[11px] text-[#94A3B8] shadow-xl">
+              Select a truck on the map or list to view its route, stops &amp; live telemetry
+            </div>
+          )}
+
+          {/* Floating Contextual Popup (FleetTrack + EnRoute style) */}
           {selectedVehicle && (
-            <div className="absolute bottom-3 right-3 z-20 w-80 max-w-[calc(100%-1.5rem)] rounded-[10px] border border-[#202C39] bg-[#111923]/95 p-3.5 shadow-2xl backdrop-blur-sm">
+            <div className="absolute bottom-3 right-3 z-20 w-80 max-w-[calc(100%-1.5rem)] rounded-[10px] border border-[#202C39] bg-[#111923]/95 p-3.5 shadow-2xl backdrop-blur-sm max-h-[82vh] overflow-y-auto">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <span className="font-mono-tech text-sm font-bold text-[#F1F5F9]">
+                    <span className="font-mono-tech text-sm font-bold text-[#F59E0B]">
                       {selectedVehicle.profile.vehicle_id}
                     </span>
                     {selectedVehicle.simulated && <SimulatedBadge />}
                   </div>
                   <p className="text-[11px] text-[#94A3B8]">
-                    {selectedVehicle.profile.cargo.description} ({selectedVehicle.profile.body_type})
+                    {vehicleOperationalStatus(selectedVehicle).label} · {selectedVehicle.profile.body_type.replace('_', ' ')}
                   </p>
                 </div>
                 <button
@@ -300,12 +320,31 @@ export function LiveFleetPage() {
                 </button>
               </div>
 
-              <div className="mt-2 flex items-center justify-between">
+              {/* FleetTrack-style Ignition + Last Updated + Freshness */}
+              <div className="mt-2 flex flex-wrap items-center gap-2 font-mono-tech text-[10px]">
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded border px-1.5 py-0.5',
+                    selectedVehicle.telemetry?.readings.ignition_on?.value
+                      ? 'border-[#22C55E]/35 bg-[#22C55E]/10 text-[#22C55E]'
+                      : 'border-[#EF4444]/35 bg-[#EF4444]/10 text-[#EF4444]'
+                  )}
+                >
+                  <KeyRound className="h-3 w-3" />
+                  {selectedVehicle.telemetry?.readings.ignition_on?.value ? 'Ignition ON' : 'Ignition OFF'}
+                </span>
+                <span className="inline-flex items-center gap-1 text-[#94A3B8]">
+                  <Clock className="h-3 w-3" />
+                  {formatRelativeTime(selectedVehicle.telemetry?.last_tick)}
+                </span>
                 <FreshnessBadge observedAt={selectedVehicle.telemetry?.last_tick} />
-                {selectedVehicle.open_incidents[0]?.risk && (
-                  <SeverityBadge tier={selectedVehicle.open_incidents[0].risk.urgency_tier} />
-                )}
               </div>
+
+              {selectedVehicle.open_incidents[0]?.risk && (
+                <div className="mt-1.5">
+                  <SeverityBadge tier={selectedVehicle.open_incidents[0].risk.urgency_tier} />
+                </div>
+              )}
 
               {/* Telemetry Snapshot */}
               <div className="mt-3 grid grid-cols-2 gap-2 rounded-lg border border-[#202C39] bg-[#0B111B] p-2.5 font-mono-tech text-[11px]">
@@ -361,6 +400,38 @@ export function LiveFleetPage() {
                       Max {selectedVehicle.profile.cargo.max_temp_c}°C
                     </span>
                   </div>
+                )}
+              </div>
+
+              {/* Route & Stops Details for Selected Truck */}
+              <div className="mt-2.5 rounded-lg border border-[#202C39] bg-[#0B111B] p-2.5 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2 font-mono-tech">
+                  <span className="flex items-center gap-1 text-[#00C8F5]">
+                    <RouteIcon className="h-3 w-3" />
+                    {selectedVehicle.route ? selectedVehicle.route.route_id : 'No route assigned'}
+                  </span>
+                  {selectedRouteKm > 0 && (
+                    <span className="text-[#94A3B8]">
+                      {(selectedVehicle.navigation?.route_progress_km ?? 0).toFixed(1)}/{selectedRouteKm.toFixed(1)} km
+                    </span>
+                  )}
+                </div>
+                {selectedWaypoints.length > 0 ? (
+                  <div className="space-y-1 border-t border-[#202C39] pt-1.5">
+                    {selectedWaypoints.map((wp, idx) => (
+                      <div key={`${wp.poi_id}-${idx}`} className="flex items-center justify-between font-mono-tech text-[10px]">
+                        <span className="flex items-center gap-1 text-[#C6F64E] truncate">
+                          <MapPin className="h-2.5 w-2.5 shrink-0" />
+                          S{idx + 1}: {wp.name} ({wp.action})
+                        </span>
+                        <span className="text-[#64748B] shrink-0">{wp.stay_minutes}m</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="font-mono-tech text-[10px] text-[#64748B]">
+                    {resources?.pois.length ?? 0} corridor stops available along route
+                  </p>
                 )}
               </div>
 
