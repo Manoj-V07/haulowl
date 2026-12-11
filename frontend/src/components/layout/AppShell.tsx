@@ -24,6 +24,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { cn, formatRelativeTime } from '@/lib/utils';
+import { api } from '@/lib/api';
 import { useAuthStore } from '@/store/authStore';
 import { useRealtimeStream } from '@/hooks/useRealtimeStream';
 import { HaulOwlLogo } from '@/components/shared/HaulOwlLogo';
@@ -116,6 +117,7 @@ export function AppShell() {
     wsStatus,
     lastHeartbeatAt,
     notifications,
+    expiresAt,
     clearSession,
   } = useAuthStore();
   const location = useLocation();
@@ -249,9 +251,10 @@ export function AppShell() {
           <button
             type="button"
             onClick={() => {
+              if (expiresAt !== null) void api.logoutStaff().catch(() => {});
               clearSession();
               queryClient.clear();
-              navigate('/login');
+              navigate('/login', { replace: true });
             }}
             title="Sign out"
             className="rounded-md p-1.5 text-[#94A3B8] hover:bg-[#16212D] hover:text-[#EF4444]"

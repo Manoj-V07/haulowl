@@ -74,12 +74,24 @@ export function DriversPage() {
         )}
         {driversQuery.data?.length === 0 && <p className="text-sm text-[#94A3B8]">Drivers appear here after registering in the mobile app.</p>}
         {driversQuery.data?.filter((driver) =>
-          [driver.name, driver.username, driver.offer?.vehicle_id].some((value) => value?.toLowerCase().includes(search.trim().toLowerCase()))
+          [driver.name, driver.username, driver.vehicle_id, driver.offer?.vehicle_id].some((value) => value?.toLowerCase().includes(search.trim().toLowerCase()))
         ).map((driver) => (
           <article key={driver.username} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#202C39] bg-[#111923] p-4">
             <div>
               <h3 className="font-semibold text-[#F1F5F9]">{driver.name}</h3>
-              <p className="text-xs text-[#94A3B8]">@{driver.username}{driver.offer ? ` ? ${driver.offer.vehicle_id} ? ${driver.offer.status === 'PENDING' ? 'Awaiting response' : driver.offer.status === 'ACCEPTED' ? 'Accepted' : 'Declined'}` : ' ? No trip offer'}</p>
+              <p className="text-xs text-[#94A3B8]">
+                @{driver.username}
+                {driver.vehicle_id ? ` · Truck ${driver.vehicle_id}` : ''}
+                {driver.offer
+                  ? ` · ${driver.offer.vehicle_id} · ${
+                      driver.offer.status === 'PENDING'
+                        ? 'Awaiting response'
+                        : driver.offer.status === 'ACCEPTED'
+                        ? 'Accepted'
+                        : `Declined${driver.offer.decline_reason ? ` (${driver.offer.decline_reason})` : ''}`
+                    }`
+                  : ' · No trip offer'}
+              </p>
             </div>
             {driver.offer?.status !== 'PENDING' && (
               <Link to={`/trips?driver=${encodeURIComponent(driver.username)}`} className="rounded-lg bg-[#C6F64E] px-3 py-2 text-xs font-semibold text-[#080D14]">

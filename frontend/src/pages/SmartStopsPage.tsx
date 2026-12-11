@@ -248,7 +248,7 @@ export function SmartStopsPage() {
                   </div>
                 </div>
 
-                {/* Transparent Agent 7 Rationale */}
+                {/* Stop recommendation rationale */}
                 <div className="rounded-lg border border-[#202C39] bg-[#0B111B] p-3 text-xs leading-relaxed text-[#F1F5F9]">
                   {stopCard.explanation}
                 </div>

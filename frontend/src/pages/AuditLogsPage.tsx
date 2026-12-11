@@ -41,7 +41,7 @@ export function AuditLogsPage() {
             Cryptographic Audit Journal
           </h1>
           <p className="text-xs text-[#94A3B8]">
-            Append-only SHA-256 hash-chained ledger of agent operations, HITL decisions, and trace IDs (secrets redacted).
+            Tamper-evident record of fleet operations and dispatcher decisions.
           </p>
         </div>
 
@@ -129,7 +129,7 @@ export function AuditLogsPage() {
                         {formatTimestamp(String(e.at ?? ''))}
                       </td>
                       <td className="px-3.5 py-2.5 font-semibold text-[#00C8F5]">
-                        {String(e.operation ?? '')}
+                        {String(e.operation ?? '').replace(/^agent\d+\./i, '')}
                       </td>
                       <td className="px-3.5 py-2.5 text-[#A78BFA]">{String(e.kind ?? '')}</td>
                       <td className="px-3.5 py-2.5">

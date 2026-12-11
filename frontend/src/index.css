@@ -1,5 +1,4 @@
 @import "maplibre-gl/dist/maplibre-gl.css";
-@import "@xyflow/react/dist/style.css";
 
 @tailwind base;
 @tailwind components;
@@ -83,30 +82,6 @@ body,
 }
 .maplibregl-ctrl-icon {
   filter: invert(0.88);
-}
-
-/* React Flow dark overrides */
-.react-flow__background {
-  background-color: #080d14 !important;
-}
-.react-flow__controls {
-  background: #111923 !important;
-  border: 1px solid #202c39 !important;
-  border-radius: 8px !important;
-}
-.react-flow__controls-button {
-  background: #111923 !important;
-  border-bottom: 1px solid #202c39 !important;
-  fill: #94a3b8 !important;
-}
-.react-flow__controls-button:hover {
-  background: #16212d !important;
-  fill: #f1f5f9 !important;
-}
-.react-flow__minimap {
-  background: #0b111b !important;
-  border: 1px solid #202c39 !important;
-  border-radius: 8px !important;
 }
 
 .font-display {

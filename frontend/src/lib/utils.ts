@@ -72,6 +72,16 @@ export function routeTotalKm(polyline: GeoLocation[] | null | undefined): number
   return total;
 }
 
+export function estimateDeliveryWindowHours(
+  origin: GeoLocation,
+  destination: GeoLocation
+): { straightKm: number; roadKm: number; recommendedHours: number } {
+  const straightKm = haversineKm(origin, destination);
+  const roadKm = straightKm * 1.25;
+  const recommendedHours = Math.min(168, Math.max(2, Math.ceil(roadKm / 45 + 1.5)));
+  return { straightKm, roadKm, recommendedHours };
+}
+
 export function isTelemetryStale(lastTick: string | null | undefined, maxAgeSec = 120): boolean {
   if (!lastTick) return true;
   const age = (Date.now() - new Date(lastTick).getTime()) / 1000;

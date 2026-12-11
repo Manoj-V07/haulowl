@@ -17,7 +17,7 @@ from haulowl.infra.postgres_lock_manager import PostgresResourceLockManager
 from haulowl.phase1.api import create_app as create_monitoring_app
 from haulowl.phase1.monitor import utcnow
 
-from .booking import WebhookBookingGateway
+from .booking import LocalBookingGateway, WebhookBookingGateway
 from .discovery import CorridorRouting, MemoryRegistry, PostGISRegistry, ResourceDiscoveryAgent
 from .models import ProviderUpdate
 from .planning import AlternativeLogisticsAgent
@@ -35,6 +35,16 @@ class Approval(BaseModel):
 
 def authorized(header, token):
     return bool(token and header and secrets.compare_digest(header.encode(), f"Bearer {token}".encode()))
+
+
+def dispatcher_socket_credentials(websocket):
+    authorization = websocket.headers.get("authorization")
+    protocols = websocket.scope.get("subprotocols", [])
+    if not authorization and len(protocols) == 2 and protocols[0] == "haulowl.session":
+        return f"Bearer {protocols[1]}", protocols[0]
+    if not authorization and (token := websocket.query_params.get("token")):
+        authorization = f"Bearer {token}"
+    return authorization, None
 
 
 def create_app(
@@ -56,11 +66,21 @@ def create_app(
         )
     if gateway is None and (url := os.getenv("HAULOWL_BOOKING_GATEWAY_URL")):
         gateway = WebhookBookingGateway(url, os.getenv("HAULOWL_BOOKING_GATEWAY_TOKEN", ""))
+    elif gateway is None and os.getenv("HAULOWL_LOCAL_BOOKING_GATEWAY") == "1":
+        gateway = LocalBookingGateway()
     dispatcher_token = dispatcher_token or os.getenv("HAULOWL_DISPATCHER_TOKEN")
     provider_token = provider_token or os.getenv("HAULOWL_PROVIDER_CALLBACK_TOKEN")
     app.state.dispatcher_token = dispatcher_token
     app.state.provider_token = provider_token
     app.state.recovery_registry = registry
+
+    async def dispatcher_access(authorization):
+        if authorized(authorization, dispatcher_token):
+            return True
+        staff = getattr(app.state, "staff_access", None)
+        return bool(staff and await staff.role_for(authorization) == "dispatcher")
+
+    app.state.dispatcher_access = dispatcher_access
     if watchdog_seconds is None:
         watchdog_seconds = float(os.getenv("HAULOWL_RESCUE_WATCHDOG_SECONDS", "2"))
     if acceptance_seconds is None:
@@ -131,7 +151,7 @@ def create_app(
 
     @app.get("/incidents/{incident_id}/plans")
     async def inspect(incident_id: str, authorization: str | None = Header(default=None)):
-        if not authorized(authorization, dispatcher_token):
+        if not await dispatcher_access(authorization):
             raise HTTPException(401, "Dispatcher credentials required")
         try:
             return await app.state.recovery.inspection(incident_id)
@@ -140,7 +160,7 @@ def create_app(
 
     @app.post("/incidents/{incident_id}/approve-plan")
     async def approve(incident_id: str, body: Approval, authorization: str | None = Header(default=None)):
-        if not authorized(authorization, dispatcher_token):
+        if not await dispatcher_access(authorization):
             raise HTTPException(401, "Dispatcher credentials required")
         recovery = app.state.recovery
         try:
@@ -162,10 +182,8 @@ def create_app(
 
     @app.websocket("/incidents/{incident_id}/plans/ws")
     async def feed(websocket: WebSocket, incident_id: str):
-        auth_header = websocket.headers.get("authorization")
-        if not auth_header and (token := websocket.query_params.get("token")):
-            auth_header = f"Bearer {token}"
-        if not authorized(auth_header, dispatcher_token):
+        auth_header, subprotocol = dispatcher_socket_credentials(websocket)
+        if not await dispatcher_access(auth_header):
             await websocket.close(code=1008)
             return
         recovery = app.state.recovery
@@ -179,7 +197,7 @@ def create_app(
             recovery.listeners.setdefault(incident_id, set()).add(queue)
         receive = update = None
         try:
-            await websocket.accept()
+            await websocket.accept(subprotocol=subprotocol)
             await websocket.send_json(snapshot)
             receive = asyncio.create_task(websocket.receive())
             update = asyncio.create_task(queue.get())

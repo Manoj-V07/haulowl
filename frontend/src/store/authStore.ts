@@ -18,6 +18,7 @@ export type WsConnectionStatus = 'disconnected' | 'connecting' | 'connected' | '
 
 interface AuthState {
   token: string;
+  expiresAt: number | null;
   role: UserRole | null;
   vehicleId: string | null;
   capabilities: Record<string, boolean>;
@@ -33,6 +34,7 @@ interface AuthState {
 
   setSession: (session: {
     token: string;
+    expiresAt?: number;
     role: UserRole;
     vehicleId: string | null;
     capabilities: Record<string, boolean>;
@@ -48,10 +50,16 @@ interface AuthState {
   markAllNotificationsRead: () => void;
 }
 
+type SavedSession = Pick<AuthState,
+  'token' | 'expiresAt' | 'role' | 'vehicleId' | 'capabilities' | 'sidebarCollapsed' |
+  'preferredLanguage' | 'distanceUnit' | 'speedUnit' | 'voiceAlertsEnabled'
+>;
+
 export const useAuthStore = create<AuthState>()(
   persist(
     (set) => ({
       token: '',
+      expiresAt: null,
       role: null,
       vehicleId: null,
       capabilities: {},
@@ -65,16 +73,19 @@ export const useAuthStore = create<AuthState>()(
       notifications: [],
       liveEvents: [],
 
-      setSession: ({ token, role, vehicleId, capabilities }) =>
-        set({ token, role, vehicleId, capabilities }),
+      setSession: ({ token, role, vehicleId, capabilities, expiresAt = null }) =>
+        set({ token, role, vehicleId, capabilities, expiresAt }),
 
       clearSession: () =>
         set({
           token: '',
+          expiresAt: null,
           role: null,
           vehicleId: null,
           capabilities: {},
           wsStatus: 'disconnected',
+          lastHeartbeatAt: null,
+          notifications: [],
           liveEvents: [],
         }),
 
@@ -173,8 +184,15 @@ export const useAuthStore = create<AuthState>()(
     }),
     {
       name: 'haulowl-session-v1',
+      version: 1,
+      migrate: (saved) => {
+        const session = saved as SavedSession;
+        if (session.role === 'driver') return { ...session, expiresAt: null };
+        return { ...session, token: '', expiresAt: null, role: null, vehicleId: null, capabilities: {} };
+      },
       partialize: (state) => ({
         token: state.token,
+        expiresAt: state.expiresAt,
         role: state.role,
         vehicleId: state.vehicleId,
         capabilities: state.capabilities,

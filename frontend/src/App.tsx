@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
@@ -37,8 +38,8 @@ function RequireAuth({
   children: React.ReactNode;
   allowedRoles?: UserRole[];
 }) {
-  const { token, role } = useAuthStore();
-  if (!token || !role) {
+  const { token, role, expiresAt } = useAuthStore();
+  if (!token || !role || (expiresAt !== null && expiresAt <= Date.now())) {
     return <Navigate to="/login" replace />;
   }
   if (allowedRoles && !allowedRoles.includes(role)) {
@@ -55,6 +56,20 @@ function DefaultHome() {
 }
 
 export function App() {
+  const expiresAt = useAuthStore((state) => state.expiresAt);
+
+  useEffect(() => {
+    if (expiresAt === null) return;
+    const timer = window.setTimeout(() => {
+      const session = useAuthStore.getState();
+      if (session.expiresAt === expiresAt) {
+        session.clearSession();
+        queryClient.clear();
+      }
+    }, Math.max(0, expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [expiresAt]);
+
   return (
     <QueryClientProvider client={queryClient}>
       <Routes>

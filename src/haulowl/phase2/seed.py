@@ -44,7 +44,45 @@ def corridor_providers():
                 available_capacity_kg=15000, cargo_categories=DRY),
         fixture("vadipatti-mobile-ccs", Category.MOBILE_EV_CHARGER, 10.0825, 77.9590, 11000, 30,
                 charger_connectors={"CCS2"}),
+        *_regional_corridor_providers(),
     ]
+
+
+def _regional_corridor_providers():
+    """Additional corridor recovery providers covering Chennai, Trichy, Salem, Coimbatore, Hosur, and Tirunelveli."""
+    hubs = [
+        ("chennai", 13.0827, 80.2707),
+        ("vellore", 12.9165, 79.1325),
+        ("trichy", 10.7905, 78.7047),
+        ("salem", 11.6643, 78.1460),
+        ("coimbatore", 11.0168, 76.9558),
+        ("hosur", 12.7409, 77.8253),
+        ("tirunelveli", 8.7139, 77.7567),
+    ]
+    tanker_cargo = DRY | {"HAZMAT"}
+    providers = [
+        fixture("dindigul-ev-mech", Category.MECHANIC, 10.3675, 77.9810, 6800, 25, powertrains={"BEV"}),
+    ]
+    for slug, lat, lon in hubs:
+        providers.extend([
+            fixture(f"{slug}-ev-flatbed", Category.TOW_TRUCK, lat + 0.012, lon - 0.014, 14500, 35,
+                    rated_gvw_kg=35000, max_vehicle_dimensions=CORRIDOR_LIMITS, max_towed_axles=6,
+                    supports_ev_flatbed=True, tow_deck_height_m=0.8),
+            fixture(f"{slug}-mobile-ccs", Category.MOBILE_EV_CHARGER, lat - 0.010, lon + 0.012, 10800, 30,
+                    charger_connectors={"CCS2"}),
+            fixture(f"{slug}-ev-mech", Category.MECHANIC, lat + 0.008, lon + 0.010, 7400, 30,
+                    powertrains={"BEV"}),
+            fixture(f"{slug}-diesel-mech", Category.MECHANIC, lat - 0.009, lon - 0.011, 4900, 25,
+                    powertrains={"DIESEL", "CNG", "LNG", "HYBRID"}),
+            fixture(f"{slug}-tanker-rep", Category.REPLACEMENT_TRUCK, lat + 0.015, lon + 0.008, 16500, 20,
+                    available_capacity_kg=18000, body_types={"TANKER", "FLATBED"}, cargo_categories=tanker_cargo),
+            fixture(f"{slug}-dry-van-rep", Category.REPLACEMENT_TRUCK, lat - 0.014, lon + 0.006, 12500, 18,
+                    available_capacity_kg=16000, body_types={"DRY_VAN"}, cargo_categories=DRY),
+            fixture(f"{slug}-reefer-rep", Category.REPLACEMENT_TRUCK, lat + 0.005, lon - 0.018, 18500, 16,
+                    available_capacity_kg=15000, body_types={"REEFER"}, cargo_categories=COLD,
+                    temperature_setpoint_c=-20),
+        ])
+    return providers
 
 
 def seed_postgis(dsn):

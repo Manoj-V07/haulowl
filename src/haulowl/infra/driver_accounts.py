@@ -40,22 +40,34 @@ class DriverAccounts:
                 conn.execute("""CREATE TABLE IF NOT EXISTS driver_accounts (
                     username TEXT PRIMARY KEY, name TEXT NOT NULL, salt TEXT NOT NULL,
                     password_hash TEXT NOT NULL, session_hash TEXT UNIQUE,
-                    offer_json TEXT
+                    vehicle_id TEXT, offer_json TEXT
                 )""")
+                try:
+                    conn.execute("ALTER TABLE driver_accounts ADD COLUMN vehicle_id TEXT")
+                except Exception:
+                    pass
                 conn.execute("""CREATE TABLE IF NOT EXISTS driver_trip_access (
                     trip_id TEXT PRIMARY KEY, secret TEXT NOT NULL
+                )""")
+                conn.execute("""CREATE TABLE IF NOT EXISTS staff_sessions (
+                    session_hash TEXT PRIMARY KEY, role TEXT NOT NULL, expires_at BIGINT NOT NULL
+                )""")
+                conn.execute("""CREATE TABLE IF NOT EXISTS staff_accounts (
+                    role TEXT NOT NULL, username TEXT NOT NULL, name TEXT NOT NULL,
+                    salt TEXT NOT NULL, password_hash TEXT NOT NULL,
+                    PRIMARY KEY (role, username)
                 )""")
             result = conn.execute(sql.replace("?", "%s") if self.postgres else sql, params)
             value = [dict(row) for row in result.fetchall()] if rows else result.rowcount
         self.initialized = True
         return value
 
-    def register(self, username, name, password, token):
+    def register(self, username, name, password, token, vehicle_id=None):
         salt = secrets.token_hex(16)
         return self.execute(
-            """INSERT INTO driver_accounts (username, name, salt, password_hash, session_hash)
-               VALUES (?, ?, ?, ?, ?) ON CONFLICT (username) DO NOTHING""",
-            (username, name, salt, password_hash(password, salt), token_hash(token)),
+            """INSERT INTO driver_accounts (username, name, salt, password_hash, session_hash, vehicle_id)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (username) DO NOTHING""",
+            (username, name, salt, password_hash(password, salt), token_hash(token), vehicle_id),
         )
 
     def credentials(self, username):
@@ -72,14 +84,22 @@ class DriverAccounts:
 
     def find(self, *, username=None, token=None):
         if username is not None:
-            rows = self.execute("SELECT username, name, offer_json FROM driver_accounts WHERE username = ?", (username,), rows=True)
+            rows = self.execute("SELECT username, name, vehicle_id, offer_json FROM driver_accounts WHERE username = ?", (username,), rows=True)
         else:
-            rows = self.execute("SELECT username, name, offer_json FROM driver_accounts WHERE session_hash = ?", (token_hash(token),), rows=True)
+            rows = self.execute("SELECT username, name, vehicle_id, offer_json FROM driver_accounts WHERE session_hash = ?", (token_hash(token),), rows=True)
+        return self.decode(rows[0]) if rows else None
+
+    def find_by_vehicle(self, vehicle_id: str):
+        rows = self.execute(
+            "SELECT username, name, vehicle_id, offer_json FROM driver_accounts WHERE UPPER(vehicle_id) = UPPER(?) ORDER BY username LIMIT 1",
+            (vehicle_id.strip(),),
+            rows=True,
+        )
         return self.decode(rows[0]) if rows else None
 
     def list(self):
         return [self.decode(row) for row in self.execute(
-            "SELECT username, name, offer_json FROM driver_accounts ORDER BY name, username", rows=True,
+            "SELECT username, name, vehicle_id, offer_json FROM driver_accounts ORDER BY name, username", rows=True,
         )]
 
     def update_offer(self, username, previous, offer):

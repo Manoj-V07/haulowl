@@ -152,10 +152,18 @@ class RecoveryService:
                 raise RecoveryConflict("This incident already has an active recovery")
             await self.replan()
             inspection = self.plans.get(incident_id)
-            plan = inspection.recommendation if inspection else None
-            if plan is None or plan.plan_id != plan_id:
-                raise RecoveryConflict("Recommendation changed or is no longer feasible")
-            available_backups = {item.plan_id: item.total_estimated_cost_inr for item in inspection.alternatives}
+            all_options = [
+                *([inspection.recommendation] if inspection and inspection.recommendation else []),
+                *(inspection.alternatives if inspection else []),
+            ]
+            plan = next((item for item in all_options if item.plan_id == plan_id), None)
+            if plan is None:
+                raise RecoveryConflict("Selected plan changed or is no longer feasible")
+            available_backups = {
+                item.plan_id: item.total_estimated_cost_inr
+                for item in all_options
+                if item.plan_id != plan.plan_id
+            }
             if set(backup_ids) - available_backups.keys():
                 raise RecoveryConflict("One or more backup plans are no longer available")
             approved = {key: available_backups[key] for key in backup_ids}

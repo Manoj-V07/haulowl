@@ -92,7 +92,6 @@ export function SmartStopsScreen() {
       <View style={styles.card}>
         <View style={styles.headerRow}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.kicker}>AGENTS 6 &amp; 7 · CO-PILOT</Text>
             <Text style={styles.title}>Smart Fuel, Charge &amp; Rest Stops</Text>
           </View>
           <View style={styles.langToggle}>

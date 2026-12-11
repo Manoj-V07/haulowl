@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -10,38 +10,67 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { useDriver } from '../context/DriverContext';
-import { driverApi, normalizeBaseUrl, type DriverAccountSession } from '../lib/api';
+import { API_BASE_URL, driverApi, normalizeBaseUrl } from '../lib/api';
+import { formatIndianVehicleReg } from '../lib/geo';
 import { COLORS } from '../theme';
 import type { Language } from '../types/haulowl';
+
+const SERVER_URL_STORAGE_KEY = 'haulowl.serverUrl';
+const RENDER_URL = 'https://haulowl-api.onrender.com';
 
 export function LoginScreen({
   notice,
 }: {
   notice?: string;
 } = {}) {
-  const { draftBaseUrl, signIn, signInAccount } = useDriver();
+  const { signIn, signInAccount } = useDriver();
 
-  const [serverUrl, setServerUrl] = useState(draftBaseUrl);
   const [vehicleId, setVehicleId] = useState('');
   const [mode, setMode] = useState<'login' | 'register' | 'tripCode'>('login');
   const [name, setName] = useState('');
+  const [truckNumber, setTruckNumber] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [tripCode, setTripCode] = useState('');
   const [language, setLanguage] = useState<Language>('en');
+  const [serverUrl, setServerUrl] = useState(API_BASE_URL);
+  const [serverSettingsOpen, setServerSettingsOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    AsyncStorage.getItem(SERVER_URL_STORAGE_KEY).then((saved) => {
+      const normalized = normalizeBaseUrl(saved ?? '');
+      if (normalized) setServerUrl(normalized);
+    }).catch(() => {});
+  }, []);
+
+  const updateServerUrl = async (next: string) => {
+    const normalized = normalizeBaseUrl(next) || API_BASE_URL;
+    setServerUrl(normalized);
+    await AsyncStorage.setItem(SERVER_URL_STORAGE_KEY, normalized).catch(() => {});
+  };
+
+  const activeBaseUrl = normalizeBaseUrl(serverUrl) || API_BASE_URL;
+  const isRender = activeBaseUrl.includes('onrender.com');
+
   const handleLogin = async () => {
-    const baseUrl = normalizeBaseUrl(serverUrl);
-    if (!baseUrl) {
-      setError('HaulOwl is unavailable. Contact your dispatcher for help.');
-      return;
-    }
-    if (mode === 'tripCode' ? !vehicleId.trim() || !tripCode.trim() : !username.trim() || !password || (mode === 'register' && !name.trim())) {
-      setError(mode === 'tripCode' ? 'Enter the vehicle ID and trip code from your dispatcher.' : 'Complete all sign-in fields.');
+    const formattedTruck = formatIndianVehicleReg(truckNumber);
+    if (
+      mode === 'tripCode'
+        ? !vehicleId.trim() || !tripCode.trim()
+        : !username.trim() || !password || (mode === 'register' && (!name.trim() || formattedTruck.length < 4))
+    ) {
+      setError(
+        mode === 'tripCode'
+          ? 'Enter the vehicle ID and trip code from your dispatcher.'
+          : mode === 'register'
+          ? 'Complete all fields including a valid truck number (e.g. TN-66-AX-4307).'
+          : 'Complete all sign-in fields.'
+      );
       return;
     }
     if (mode !== 'tripCode' && !/^[a-zA-Z0-9_.-]{3,64}$/.test(username.trim())) {
@@ -56,13 +85,19 @@ export function LoginScreen({
     setError(null);
     try {
       if (mode !== 'tripCode') {
-        const result = await driverApi.authenticateAccount(baseUrl, username.trim(), password, mode === 'register' ? name.trim() : undefined);
-        await signInAccount({ baseUrl, token: result.token, language });
+        const result = await driverApi.authenticateAccount(
+          activeBaseUrl,
+          username.trim(),
+          password,
+          mode === 'register' ? name.trim() : undefined,
+          mode === 'register' ? formattedTruck : undefined
+        );
+        await signInAccount({ baseUrl: activeBaseUrl, token: result.token, language });
         return;
       }
-      const trip = await driverApi.redeemTripCode(baseUrl, vehicleId, tripCode);
+      const trip = await driverApi.redeemTripCode(activeBaseUrl, vehicleId, tripCode);
       await signIn({
-        baseUrl,
+        baseUrl: activeBaseUrl,
         vehicleId: trip.vehicle_id,
         token: trip.token,
         language,
@@ -84,33 +119,61 @@ export function LoginScreen({
         contentContainerStyle={styles.scroll}
         keyboardShouldPersistTaps="handled"
       >
-        <View style={styles.brandRow}>
-          <View style={styles.logoBadge}>
-            <Ionicons name="navigate-circle" size={28} color={COLORS.cyan} />
+        <View style={styles.headerRow}>
+          <View style={styles.brandRow}>
+            <View style={styles.logoBadge}>
+              <Ionicons name="navigate-circle" size={28} color={COLORS.cyan} />
+            </View>
+            <View>
+              <Text style={styles.brandTitle}>HAULOWL DRIVER</Text>
+              <Text style={styles.brandSub}>Trips, stops and help on the road</Text>
+            </View>
           </View>
-          <View>
-            <Text style={styles.brandTitle}>HAULOWL DRIVER</Text>
-            <Text style={styles.brandSub}>Trips, stops and help on the road</Text>
-          </View>
+          <Pressable
+            accessibilityLabel="Server settings"
+            onPress={() => setServerSettingsOpen((prev) => !prev)}
+            style={styles.gearBtn}
+          >
+            <Ionicons name="settings-outline" size={20} color={serverSettingsOpen ? COLORS.cyan : COLORS.textMuted} />
+          </Pressable>
         </View>
+
+        {serverSettingsOpen && (
+          <View style={styles.card}>
+            <Text style={styles.sectionLabel}>BACKEND SERVER ({isRender ? 'RENDER' : 'LOCAL / CUSTOM'})</Text>
+            <TextInput
+              value={serverUrl}
+              onChangeText={(val) => {
+                setServerUrl(val);
+              }}
+              onEndEditing={() => updateServerUrl(serverUrl)}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+              placeholder="http://172.17.23.216:8000"
+              placeholderTextColor={COLORS.textDim}
+              style={styles.input}
+            />
+            <View style={[styles.langRow, { marginTop: 10 }]}>
+              <Pressable
+                style={[styles.langBtn, isRender && styles.langBtnActive]}
+                onPress={() => updateServerUrl(RENDER_URL)}
+              >
+                <Text style={styles.langBtnText}>Render Cloud</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.langBtn, !isRender && styles.langBtnActive]}
+                onPress={() => updateServerUrl('http://localhost:8000')}
+              >
+                <Text style={styles.langBtnText}>Localhost</Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
 
         {notice && <Text accessibilityLiveRegion="polite" style={styles.notice}>{notice}</Text>}
 
         <View style={styles.card}>
-          {__DEV__ && (
-            <View style={styles.developmentSettings}>
-              <Text style={styles.sectionLabel}>Development server</Text>
-              <TextInput
-                value={serverUrl}
-                onChangeText={setServerUrl}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-                accessibilityLabel="Development server"
-                style={styles.input}
-              />
-            </View>
-          )}
           <View style={styles.langRow}>
             {(['login', 'register', 'tripCode'] as const).map((option) => (
               <Pressable key={option} disabled={submitting} style={[styles.langBtn, mode === option && styles.langBtnActive]} onPress={() => {
@@ -152,6 +215,18 @@ export function LoginScreen({
             {mode === 'register' && <>
               <Text style={[styles.sectionLabel, { marginTop: 14 }]}>FULL NAME</Text>
               <TextInput value={name} onChangeText={setName} maxLength={100} style={styles.input} accessibilityLabel="Full name" />
+              <Text style={[styles.sectionLabel, { marginTop: 14 }]}>TRUCK NUMBER (AUTO-FORMATS TO TN-66-AX-4307)</Text>
+              <TextInput
+                value={truckNumber}
+                onChangeText={(val) => setTruckNumber(formatIndianVehicleReg(val))}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                maxLength={24}
+                placeholder="e.g. TN-66-AX-4307"
+                placeholderTextColor={COLORS.textDim}
+                style={styles.input}
+                accessibilityLabel="Truck number"
+              />
             </>}
             <Text style={[styles.sectionLabel, { marginTop: 14 }]}>USERNAME</Text>
             <TextInput value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} maxLength={64} style={styles.input} accessibilityLabel="Username" />
@@ -222,10 +297,26 @@ const styles = StyleSheet.create({
     padding: 20,
     gap: 18,
   },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
   brandRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+  },
+  gearBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: COLORS.card,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   logoBadge: {
     width: 48,
@@ -262,7 +353,6 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
     marginBottom: 6,
   },
-  developmentSettings: { marginBottom: 14 },
   helpText: { color: COLORS.textMuted, fontSize: 13, marginVertical: 14 },
   notice: { color: COLORS.cyan, fontSize: 14 },
   input: {

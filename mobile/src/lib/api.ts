@@ -1,4 +1,3 @@
-import { Platform } from 'react-native';
 import type {
   DriverIncidentItem,
   DriverOverview,
@@ -21,18 +20,12 @@ export class ApiError extends Error {
   }
 }
 
-export function defaultBaseUrl(): string {
-  const configured = normalizeBaseUrl(process.env.EXPO_PUBLIC_API_BASE_URL ?? '');
-  if (configured || !__DEV__) return configured;
-  if (Platform.OS === 'android') {
-    return 'http://10.0.2.2:8000';
-  }
-  return 'http://localhost:8000';
-}
-
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
+
+export const API_BASE_URL = normalizeBaseUrl(process.env.EXPO_PUBLIC_API_BASE_URL ?? '')
+  || 'https://haulowl-api.onrender.com';
 
 async function request<T>(
   baseUrl: string,
@@ -60,9 +53,11 @@ async function request<T>(
 
   if (!res.ok) {
     const payload = res.status < 500 ? await res.json().catch(() => null) : null;
-    const detail = typeof payload?.detail === 'string' && payload.detail
-      ? payload.detail
-      : 'HaulOwl could not complete the request. Please try again.';
+    const rawDetail = typeof payload?.detail === 'string' && payload.detail ? payload.detail : '';
+    const detail =
+      res.status === 404 && (!rawDetail || rawDetail === 'Not Found')
+        ? `Not Found on ${cleanBase}. Check the server URL in settings (gear icon) — if your trip or driver routes are running locally, switch from Render to your local backend URL.`
+        : rawDetail || 'HaulOwl could not complete the request. Please try again.';
     throw new ApiError(res.status, detail);
   }
 
@@ -93,6 +88,7 @@ export type DriverNotification = {
 export type DriverAccount = {
   name: string;
   username: string;
+  vehicle_id?: string | null;
   can_open_trip?: boolean;
   offer: {
     trip_id: string;
@@ -100,6 +96,7 @@ export type DriverAccount = {
     origin_label: string;
     destination_label: string;
     driver_notes: string | null;
+    decline_reason?: string | null;
     created_at?: string | null;
     status: 'PENDING' | 'ACCEPTED' | 'DECLINED';
   } | null;
@@ -108,10 +105,21 @@ export type DriverAccount = {
 };
 
 export const driverApi = {
-  authenticateAccount: (baseUrl: string, username: string, password: string, name?: string) =>
+  authenticateAccount: (
+    baseUrl: string,
+    username: string,
+    password: string,
+    name?: string,
+    vehicleId?: string
+  ) =>
     request<{ token: string }>(baseUrl, name === undefined ? '/api/auth/drivers/login' : '/api/auth/drivers/register', {
       method: 'POST',
-      body: JSON.stringify({ username, password, name }),
+      body: JSON.stringify({
+        username,
+        password,
+        name,
+        ...(vehicleId ? { vehicle_id: vehicleId } : {}),
+      }),
     }),
 
   getAccount: ({ baseUrl, token }: DriverAccountSession) =>
@@ -120,10 +128,18 @@ export const driverApi = {
   logoutAccount: ({ baseUrl, token }: DriverAccountSession) =>
     request(baseUrl, '/api/auth/drivers/logout', { method: 'POST' }, token),
 
-  respondToOffer: ({ baseUrl, token }: DriverAccountSession, tripId: string, accepted: boolean) =>
+  respondToOffer: (
+    { baseUrl, token }: DriverAccountSession,
+    tripId: string,
+    accepted: boolean,
+    reason?: string
+  ) =>
     request<DriverAccount>(baseUrl, `/api/driver-account/offers/${encodeURIComponent(tripId)}/decision`, {
       method: 'POST',
-      body: JSON.stringify({ accepted }),
+      body: JSON.stringify({
+        accepted,
+        ...(reason?.trim() ? { reason: reason.trim() } : {}),
+      }),
     }, token),
 
   redeemTripCode: (baseUrl: string, vehicleId: string, tripCode: string) =>
@@ -238,6 +254,23 @@ export const driverApi = {
       baseUrl,
       `/api/driver/${encodeURIComponent(vehicleId)}/incidents`,
       {},
+      token
+    ),
+
+  resolveIncident: (
+    baseUrl: string,
+    vehicleId: string,
+    token: string,
+    incidentId: string,
+    notes?: string
+  ) =>
+    request<{ incident: DriverIncidentItem['incident']; resumed: boolean }>(
+      baseUrl,
+      `/api/driver/${encodeURIComponent(vehicleId)}/incidents/${encodeURIComponent(incidentId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(notes ? { notes } : {}),
+      },
       token
     ),
 

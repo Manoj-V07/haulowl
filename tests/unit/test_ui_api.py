@@ -1,5 +1,7 @@
 """Integration tests for the HaulOwl UI operational read API and auth boundaries."""
 
+import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from haulowl.infra.incident_store import SQLiteIncidentStore
@@ -60,6 +62,50 @@ def test_auth_verify_and_role_isolation():
             headers={"Authorization": "Bearer drv-secret-1"},
         )
         assert forbidden.status_code == 401
+
+
+def test_staff_sign_in_issues_revocable_sessions_with_role_scoped_access(monkeypatch):
+    monkeypatch.setenv("HAULOWL_DISPATCHER_USERNAME", "dispatch")
+    monkeypatch.setenv("HAULOWL_DISPATCHER_PASSWORD", "dispatch-password")
+    monkeypatch.setenv("HAULOWL_FLEET_OPERATOR_USERNAME", "fleet")
+    monkeypatch.setenv("HAULOWL_FLEET_OPERATOR_PASSWORD", "fleet-password")
+    app = make_test_app()
+
+    with TestClient(app) as client:
+        login_url = "/api/auth/login"
+        dispatcher_login = {"role": "dispatcher", "username": "dispatch", "password": "dispatch-password"}
+        assert client.post(login_url, json={**dispatcher_login, "password": "disp-secret"}).status_code == 401
+        assert client.post(login_url, json={**dispatcher_login, "role": "fleet_operator"}).status_code == 401
+
+        dispatcher = client.post(login_url, json=dispatcher_login)
+        assert dispatcher.status_code == 200
+        assert dispatcher.headers["cache-control"] == "no-store"
+        session = dispatcher.json()
+        assert session["role"] == "dispatcher"
+        assert session["token"] not in (dispatcher_login["password"], "disp-secret")
+        headers = {"Authorization": f"Bearer {session['token']}"}
+        assert client.get("/api/dispatcher/overview", headers=headers).status_code == 200
+        assert client.get("/dispatcher/risks", headers=headers).status_code == 200
+        assert client.get("/dispatcher/audit-head", headers=headers).status_code == 200
+        assert client.get("/incidents/unknown/plans", headers=headers).status_code == 404
+        with client.websocket_connect("/api/dispatcher/ws", subprotocols=["haulowl.session", session["token"]]) as ws:
+            assert ws.accepted_subprotocol == "haulowl.session"
+            assert ws.receive_json()["event_type"] == "Connected"
+
+        fleet = client.post(login_url, json={"role": "fleet_operator", "username": "Fleet", "password": "fleet-password"})
+        assert fleet.status_code == 200
+        fleet_token = fleet.json()["token"]
+        fleet_headers = {"Authorization": f"Bearer {fleet_token}"}
+        assert client.get("/api/dispatcher/vehicles", headers=fleet_headers).status_code == 200
+        assert client.get("/api/dispatcher/overview", headers=fleet_headers).status_code == 401
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/api/dispatcher/ws", subprotocols=["haulowl.session", fleet_token]):
+                pass
+
+        assert client.post("/api/auth/logout", headers=headers).status_code == 204
+        assert client.get("/api/dispatcher/overview", headers=headers).status_code == 401
+        monkeypatch.setattr("haulowl.infra.staff_access.time", lambda: fleet.json()["expires_at"])
+        assert client.get("/api/dispatcher/vehicles", headers=fleet_headers).status_code == 401
 
 
 def test_simulation_populates_overview_incidents_agents_and_driver_scope():
@@ -406,3 +452,313 @@ def test_trip_code_grants_access_only_to_the_active_trip(monkeypatch):
         assert client.post(f"{driver_url}/trip/complete", headers=next_driver).status_code == 200
         assert client.post(redeem_url, json=next_request).status_code == 401
         assert client.get(f"{driver_url}/overview", headers=next_driver).status_code == 401
+
+
+def test_staff_registration_and_chennai_bev_tanker_recovery():
+    from datetime import datetime, timedelta, timezone
+
+    app = make_test_app()
+    with TestClient(app) as client:
+        reg = client.post("/api/auth/register", json={
+            "role": "dispatcher",
+            "name": "Kanwal Kishore",
+            "username": "kanwal",
+            "password": "strong-password-1",
+        })
+        assert reg.status_code == 201, reg.text
+        token = reg.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        assert reg.json()["role"] == "dispatcher"
+
+        # Duplicate registration for the same role returns 409
+        dup = client.post("/api/auth/register", json={
+            "role": "dispatcher",
+            "name": "Kanwal Kishore",
+            "username": "kanwal",
+            "password": "strong-password-1",
+        })
+        assert dup.status_code == 409
+
+        # Same username can still register as fleet_operator
+        fleet_reg = client.post("/api/auth/register", json={
+            "role": "fleet_operator",
+            "name": "Kanwal Kishore",
+            "username": "kanwal",
+            "password": "strong-password-1",
+        })
+        assert fleet_reg.status_code == 201
+
+        # Can log in with the registered account
+        login = client.post("/api/auth/login", json={
+            "role": "dispatcher",
+            "username": "kanwal",
+            "password": "strong-password-1",
+        })
+        assert login.status_code == 200
+
+        # Register a BEV Tanker at Chennai (13.0827, 80.2707) with 14h window -> feasible recovery plan
+        deadline = (datetime.now(timezone.utc) + timedelta(hours=14)).isoformat()
+        profile_res = client.put("/profiles/TN-66-AX-4307", headers=headers, json={
+            "profile_id": "PROF-8839",
+            "vehicle_id": "TN-66-AX-4307",
+            "body_type": "TANKER",
+            "powertrain": "BEV",
+            "cargo": {
+                "category": "INDUSTRIAL",
+                "description": "Industrial liquid freight",
+                "payload_weight_kg": 9000,
+                "high_value_theft_sensitive": False,
+            },
+            "dimensions_weight": {
+                "height_m": 3.8,
+                "width_m": 2.5,
+                "length_m": 9.6,
+                "loaded_gvw_kg": 18500,
+                "axle_count": 3,
+            },
+            "delivery_deadline": deadline,
+            "safety_reserve": {
+                "min_range_reserve_km": 30,
+                "min_soc_reserve_pct": 15,
+            },
+            "charger_connectors": ["CCS2"],
+            "preferred_language": "ta",
+            "has_cargo_sensors": False,
+        })
+        assert profile_res.status_code == 200, profile_res.text
+
+        # Trigger BEV range anomaly telemetry at Chennai
+        ingest = client.post("/telemetry", headers={"Authorization": "Bearer ingest-secret"}, json={
+            "vehicle_id": "TN-66-AX-4307",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "location": {"latitude": 13.0827, "longitude": 80.2707, "speed_kmh": 0, "heading_deg": 180},
+            "ignition_on": True,
+            "battery_soc_pct": 5,
+            "estimated_range_km": 10,
+        })
+        assert ingest.status_code == 200, ingest.text
+
+        incidents = client.get("/api/dispatcher/incidents", headers=headers).json()
+        assert len(incidents) >= 1
+        inc_id = incidents[0]["incident"]["incident_id"]
+        detail = client.get(f"/api/dispatcher/incidents/{inc_id}", headers=headers).json()
+        assert detail["planning"]["status"] == "READY_FOR_APPROVAL"
+        assert detail["planning"]["recommendation"] is not None
+        assert len(detail["catalog"]["providers"]) > 0
+
+
+def test_driver_signup_with_truck_number_auto_offers_and_decline_reason(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    async def snap(points):
+        return points, "test"
+
+    monkeypatch.setattr("haulowl.ui_api.snap_waypoints_to_road", snap)
+    dispatcher = {"Authorization": "Bearer disp-secret"}
+
+    with TestClient(make_test_app()) as client:
+        reg = client.post("/api/auth/drivers/register", json={
+            "name": "Kanwal Kishore",
+            "username": "kishore",
+            "password": "strong-password-1",
+            "vehicle_id": "tn66ax4307",
+        })
+        assert reg.status_code == 201, reg.text
+        driver_headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+        acc = client.get("/api/driver-account", headers=driver_headers).json()
+        assert acc["vehicle_id"] == "TN-66-AX-4307"
+
+        # Dispatcher registers TN-66-AX-4307 and assigns a route WITHOUT specifying driver_username
+        deadline = (datetime.now(timezone.utc) + timedelta(hours=14)).isoformat()
+        ingest = {"Authorization": "Bearer ingest-secret"}
+        assert client.put("/profiles/TN-66-AX-4307", headers=ingest, json={
+            "profile_id": "PROF-TRUCK-1",
+            "vehicle_id": "TN-66-AX-4307",
+            "body_type": "DRY_VAN",
+            "powertrain": "DIESEL",
+            "cargo": {
+                "category": "GENERAL_DRY",
+                "description": "General commercial freight",
+                "payload_weight_kg": 9000,
+                "high_value_theft_sensitive": False,
+            },
+            "dimensions_weight": {
+                "height_m": 3.8,
+                "width_m": 2.5,
+                "length_m": 9.6,
+                "loaded_gvw_kg": 18500,
+                "axle_count": 3,
+            },
+            "delivery_deadline": deadline,
+            "safety_reserve": {"min_range_reserve_km": 30},
+            "charger_connectors": [],
+            "preferred_language": "en",
+            "has_cargo_sensors": False,
+        }).status_code == 200
+
+        route_payload = {
+            "route_id": "CHENNAI-MADURAI-TN-66-AX-4307",
+            "origin": {"latitude": 13.0827, "longitude": 80.2707},
+            "destination": {"latitude": 9.9252, "longitude": 78.1198},
+            "origin_label": "Chennai",
+            "destination_label": "Madurai",
+        }
+        assigned = client.put("/api/dispatcher/vehicles/TN-66-AX-4307/route", headers=dispatcher, json=route_payload)
+        assert assigned.status_code == 200, assigned.text
+        offer = assigned.json()["offer"]
+        assert offer["status"] == "PENDING"
+        assert offer["vehicle_id"] == "TN-66-AX-4307"
+        assert offer["driver_username"] == "kishore"
+
+        # Driver sees notification and declines with a reason
+        acc_pending = client.get("/api/driver-account", headers=driver_headers).json()
+        assert acc_pending["offer"]["trip_id"] == offer["trip_id"]
+        assert any(n["kind"] == "trip_offer" and n["status"] == "PENDING" for n in acc_pending["notifications"])
+
+        declined = client.post(
+            f"/api/driver-account/offers/{offer['trip_id']}/decision",
+            headers=driver_headers,
+            json={"accepted": False, "reason": "Vehicle maintenance needed"},
+        )
+        assert declined.status_code == 200, declined.text
+        declined_data = declined.json()
+        assert declined_data["offer"]["status"] == "DECLINED"
+        assert declined_data["offer"]["decline_reason"] == "Vehicle maintenance needed"
+
+        # Dispatcher assigns again -> driver accepts -> trip starts
+        assigned2 = client.put("/api/dispatcher/vehicles/TN-66-AX-4307/route", headers=dispatcher, json=route_payload)
+        assert assigned2.status_code == 200
+        offer2 = assigned2.json()["offer"]
+        accepted = client.post(
+            f"/api/driver-account/offers/{offer2['trip_id']}/decision",
+            headers=driver_headers,
+            json={"accepted": True},
+        )
+        assert accepted.status_code == 200
+        assert accepted.json()["can_open_trip"] is True
+        started = client.post("/api/driver/TN-66-AX-4307/trip/start", headers=driver_headers)
+        assert started.status_code == 200
+        assert started.json()["trip"]["status"] == "IN_PROGRESS"
+
+
+def test_simulation_generates_feasible_bev_recovery_options():
+    dispatcher = {"Authorization": "Bearer disp-secret"}
+    with TestClient(make_test_app()) as client:
+        sim = client.post("/api/simulation/run", headers=dispatcher, json={
+            "scenario": "bev_range_drop",
+            "include_safety_hazards": False,
+            "assign_routes": True,
+        })
+        assert sim.status_code == 200, sim.text
+        incidents = client.get("/api/dispatcher/incidents", headers=dispatcher).json()
+        bev_inc = next(
+            i for i in incidents
+            if i["incident"]["vehicle_id"] == "TN-58-EV-2209"
+            and i["incident"]["incident_domain"] == "ENERGY_RANGE_RISK"
+        )
+        detail = client.get(f"/api/dispatcher/incidents/{bev_inc['incident']['incident_id']}", headers=dispatcher).json()
+        assert detail["planning"]["status"] == "READY_FOR_APPROVAL"
+        assert detail["planning"]["recommendation"] is not None
+
+
+def test_driver_report_stops_truck_and_resolve_resumes_trip(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    async def snap(points):
+        return points, "test"
+
+    monkeypatch.setattr("haulowl.ui_api.snap_waypoints_to_road", snap)
+    dispatcher = {"Authorization": "Bearer disp-secret"}
+    ingest = {"Authorization": "Bearer ingest-secret"}
+
+    with TestClient(make_test_app()) as client:
+        reg = client.post("/api/auth/drivers/register", json={
+            "name": "Ravi",
+            "username": "ravi",
+            "password": "strong-password-1",
+            "vehicle_id": "TN-33-BB-5678",
+        })
+        assert reg.status_code == 201
+        driver_headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+        deadline = (datetime.now(timezone.utc) + timedelta(hours=6)).isoformat()
+        assert client.put("/profiles/TN-33-BB-5678", headers=ingest, json={
+            "profile_id": "PROF-RAVI",
+            "vehicle_id": "TN-33-BB-5678",
+            "body_type": "FLATBED",
+            "powertrain": "DIESEL",
+            "cargo": {"category": "GENERAL_DRY", "description": "Steel", "payload_weight_kg": 8000},
+            "dimensions_weight": {"height_m": 3.5, "width_m": 2.4, "length_m": 9.0, "loaded_gvw_kg": 16000, "axle_count": 3},
+            "delivery_deadline": deadline,
+            "safety_reserve": {"min_range_reserve_km": 30},
+            "charger_connectors": [],
+            "preferred_language": "en",
+            "has_cargo_sensors": False,
+        }).status_code == 200
+
+        assigned = client.put("/api/dispatcher/vehicles/TN-33-BB-5678/route", headers=dispatcher, json={
+            "route_id": "CHN-VLR-5678",
+            "origin": {"latitude": 13.0827, "longitude": 80.2707},
+            "destination": {"latitude": 12.9165, "longitude": 79.1325},
+        })
+        assert assigned.status_code == 200
+        trip_id = assigned.json()["offer"]["trip_id"]
+        assert client.post(f"/api/driver-account/offers/{trip_id}/decision", headers=driver_headers, json={"accepted": True}).status_code == 200
+        assert client.post("/api/driver/TN-33-BB-5678/trip/start", headers=driver_headers).status_code == 200
+
+        # Driver reports a problem -> truck stops (speed 0)
+        rep = client.post("/api/driver/TN-33-BB-5678/report", headers=driver_headers, json={
+            "text": "Road blocked due to accident ahead",
+            "language": "en",
+            "reported_domain": "ROUTE_SAFETY_DELAY",
+            "immobilized": True,
+            "location": {"latitude": 12.9165, "longitude": 79.1325, "speed_kmh": 50},
+        })
+        assert rep.status_code == 200, rep.text
+
+        incs = client.get("/api/driver/TN-33-BB-5678/incidents", headers=driver_headers).json()
+        assert len(incs) >= 1
+        inc_id = incs[0]["incident"]["incident_id"]
+        assert incs[0]["incident"]["status"] != "CLOSED"
+
+        ov = client.get("/api/driver/TN-33-BB-5678/overview", headers=driver_headers).json()
+        assert ov["telemetry"]["gps"]["speed_kmh"] == 0.0
+
+        # Driver marks issue resolved -> incident closed & resumed=True
+        resolved = client.post(f"/api/driver/TN-33-BB-5678/incidents/{inc_id}/resolve", headers=driver_headers, json={"notes": "Road cleared"})
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["incident"]["status"] == "CLOSED"
+        assert resolved.json()["resumed"] is True
+
+
+def test_dispatcher_can_choose_and_approve_alternative_plan_with_local_gateway(monkeypatch):
+    monkeypatch.setenv("HAULOWL_LOCAL_BOOKING_GATEWAY", "1")
+    dispatcher = {"Authorization": "Bearer disp-secret"}
+
+    with TestClient(make_test_app()) as client:
+        cfg = client.get("/api/auth/config").json()
+        assert cfg["booking_gateway_configured"] is True
+
+        sim = client.post("/api/simulation/run", headers=dispatcher, json={
+            "scenario": "diesel_dry_van_dindigul",
+            "include_safety_hazards": False,
+            "assign_routes": True,
+        })
+        assert sim.status_code == 200
+        incidents = client.get("/api/dispatcher/incidents", headers=dispatcher).json()
+        inc = next(i for i in incidents if i["incident"]["vehicle_id"] == "TN-57-DV-1042")
+        inc_id = inc["incident"]["incident_id"]
+        detail = client.get(f"/api/dispatcher/incidents/{inc_id}", headers=dispatcher).json()
+        alts = detail["planning"]["alternatives"]
+        assert len(alts) >= 1
+        chosen = alts[0]["plan_id"]
+
+        approved = client.post(
+            f"/incidents/{inc_id}/approve-plan",
+            headers=dispatcher,
+            json={"plan_id": chosen, "approved_backup_plan_ids": []},
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["plan_id"] == chosen
+        assert len(approved.json()["bookings"]) >= 1

@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { TripOfferDeclineModal } from '../components/TripOfferDeclineModal';
 import { useDriver } from '../context/DriverContext';
 import { formatRelativeTime, formatShortTime } from '../lib/geo';
 import { COLORS } from '../theme';
@@ -31,15 +32,17 @@ export function NotificationsScreen({
 
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [declineTripId, setDeclineTripId] = useState<string | null>(null);
 
   const offer = accountData?.offer ?? null;
   const notifications = accountData?.notifications ?? [];
   const safetyAlerts = overview?.navigation?.alerts ?? [];
 
-  const handleDecision = async (tripId: string, accepted: boolean) => {
+  const handleDecision = async (tripId: string, accepted: boolean, reason?: string) => {
     setBusy(true);
     try {
-      await respondToOffer(tripId, accepted);
+      await respondToOffer(tripId, accepted, reason);
+      if (!accepted) setDeclineTripId(null);
       if (accepted && onOpenTripTab) {
         onOpenTripTab();
       }
@@ -104,7 +107,7 @@ export function NotificationsScreen({
                   accessibilityRole="button"
                   disabled={busy}
                   style={styles.declineBtn}
-                  onPress={() => handleDecision(offer.trip_id, false)}
+                  onPress={() => setDeclineTripId(offer.trip_id)}
                 >
                   <Text style={styles.declineText}>Decline</Text>
                 </Pressable>
@@ -119,11 +122,13 @@ export function NotificationsScreen({
                   ) : (
                     <>
                       <Ionicons name="checkmark-circle" size={16} color={COLORS.bg} />
-                      <Text style={styles.acceptText}>Accept &amp; Open Trip</Text>
+                      <Text style={styles.acceptText}>Accept &amp; Start Trip</Text>
                     </>
                   )}
                 </Pressable>
               </View>
+            ) : offer.status === 'DECLINED' && offer.decline_reason ? (
+              <Text style={styles.offerNotes}>Declined reason: {offer.decline_reason}</Text>
             ) : null}
           </View>
         )}
@@ -180,6 +185,15 @@ export function NotificationsScreen({
           ))
         )}
       </View>
+      <TripOfferDeclineModal
+        visible={Boolean(declineTripId)}
+        submitting={busy}
+        vehicleId={offer?.vehicle_id}
+        onClose={() => setDeclineTripId(null)}
+        onSubmit={(reason) => {
+          if (declineTripId) return handleDecision(declineTripId, false, reason);
+        }}
+      />
     </ScrollView>
   );
 }

@@ -138,10 +138,16 @@ def create_app(
     app.state.fleet_ingest_token = fleet_ingest_token
 
     async def fleet_ingest(authorization: str | None = Header(default=None)):
-        if fleet_ingest_token and not (
-            authorization and secrets.compare_digest(authorization.encode(), f"Bearer {fleet_ingest_token}".encode())
+        staff = getattr(app.state, "staff_access", None)
+        if not fleet_ingest_token and (not staff or "fleet_operator" not in staff.credentials):
+            return
+        if fleet_ingest_token and authorization and secrets.compare_digest(
+            authorization.encode(), f"Bearer {fleet_ingest_token}".encode(),
         ):
-            raise HTTPException(401, "Fleet ingestion credentials required")
+            return
+        if staff and await staff.role_for(authorization) in ("dispatcher", "fleet_operator"):
+            return
+        raise HTTPException(401, "Fleet ingestion credentials required")
 
     fleet_access = [Depends(fleet_ingest)]
     app.state.fleet_ingest = fleet_ingest

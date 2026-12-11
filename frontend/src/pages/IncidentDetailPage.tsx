@@ -1,14 +1,18 @@
+import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   Bot,
+  CheckCircle2,
   Clock,
   FileWarning,
+  Info,
   MapPin,
   ShieldAlert,
   Wrench,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import {
   domainLabel,
@@ -28,6 +32,8 @@ const LIFECYCLE_STEPS: IncidentStatus[] = ['OPEN', 'ASSESSED', 'PLANNING', 'EXEC
 export function IncidentDetailPage() {
   const { incidentId } = useParams();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [resolving, setResolving] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ['incident-detail', incidentId],
@@ -35,6 +41,22 @@ export function IncidentDetailPage() {
     enabled: Boolean(incidentId),
     refetchInterval: 6000,
   });
+
+  const handleResolve = async () => {
+    if (!incidentId) return;
+    setResolving(true);
+    try {
+      const res = await api.resolveIncident(incidentId, 'Resolved by dispatcher');
+      toast.success(res.resumed ? 'Issue resolved — truck resumed on route.' : 'Issue resolved.');
+      queryClient.invalidateQueries({ queryKey: ['incident-detail', incidentId] });
+      queryClient.invalidateQueries({ queryKey: ['incidents'] });
+      queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to resolve incident');
+    } finally {
+      setResolving(false);
+    }
+  };
 
   if (detailQuery.isLoading) return <LoadingSkeleton rows={6} />;
   if (detailQuery.error || !detailQuery.data) {
@@ -265,15 +287,49 @@ export function IncidentDetailPage() {
                   Resources: {planning.recommendation.assigned_resource_ids.join(', ')}
                 </p>
               </div>
-            ) : planning.escalation ? (
-              <div className="rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs">
-                <div className="flex items-center gap-1.5 font-mono-tech font-bold text-[#EF4444]">
-                  <FileWarning className="h-4 w-4" />
-                  NO_FEASIBLE_PLAN
+            ) : planning.escalation ? (() => {
+              const isInfo = planning.escalation.violated_constraints.some(
+                (c) => c === 'MANUAL_RECOVERY_DOMAIN' || c === 'ROUTE_RISK_REQUIRES_DISPATCH_REVIEW'
+              );
+              return (
+                <div
+                  className={
+                    isInfo
+                      ? 'rounded-lg border border-[#00C8F5]/40 bg-[#00C8F5]/10 p-3 text-xs'
+                      : 'rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs'
+                  }
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      className={
+                        isInfo
+                          ? 'flex items-center gap-1.5 font-mono-tech font-bold text-[#00C8F5]'
+                          : 'flex items-center gap-1.5 font-mono-tech font-bold text-[#EF4444]'
+                      }
+                    >
+                      {isInfo ? <Info className="h-4 w-4" /> : <FileWarning className="h-4 w-4" />}
+                      {isInfo ? 'MANUAL_DISPATCH_GUIDANCE' : 'NO_FEASIBLE_PLAN'}
+                    </div>
+                    {incident.status !== 'CLOSED' && (
+                      <button
+                        type="button"
+                        disabled={resolving}
+                        onClick={handleResolve}
+                        className="inline-flex items-center gap-1 rounded bg-[#C6F64E] px-2.5 py-1 text-[11px] font-semibold text-[#080D14] hover:bg-[#C6F64E]/90 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3 w-3" />
+                        {resolving ? 'Resolving…' : 'Mark Resolved'}
+                      </button>
+                    )}
+                  </div>
+                  <p className="mt-1 text-[#F1F5F9]">
+                    {isInfo
+                      ? 'Route safety delays and security alerts are handled via manual dispatch coordination rather than automated tow/mechanic booking.'
+                      : planning.escalation.bottleneck_summary}
+                  </p>
                 </div>
-                <p className="mt-1 text-[#F1F5F9]">{planning.escalation.bottleneck_summary}</p>
-              </div>
-            ) : (
+              );
+            })() : (
               <p className="text-xs text-[#64748B]">
                 No recovery recommendation computed yet (requires HIGH or URGENT risk tier).
               </p>

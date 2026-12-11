@@ -58,7 +58,6 @@ def create_app(
     if safety_source is None and (url := os.getenv("HAULOWL_SAFETY_FEED_URL")):
         safety_source = HTTPSafetyFeed(url, os.getenv("HAULOWL_SAFETY_FEED_TOKEN"), navigation_policy.dependency_seconds)
     safety_token = safety_token or os.getenv("HAULOWL_SAFETY_PROVIDER_TOKEN")
-    dispatcher_token = phase3.get("dispatcher_token") or os.getenv("HAULOWL_DISPATCHER_TOKEN")
 
     guidance = RouteGuidanceAgent(
         app.state.bus, app.state.driver_stops, navigation_store, navigation_router, navigation_policy, clock,
@@ -137,7 +136,7 @@ def create_app(
 
     @app.get("/dispatcher/risks")
     async def dispatcher_risks(authorization: str | None = Header(default=None)):
-        if not authorized(authorization, dispatcher_token):
+        if not await app.state.dispatcher_access(authorization):
             raise HTTPException(401, "Dispatcher credentials required")
         recovery = app.state.recovery
         async with recovery.lock:

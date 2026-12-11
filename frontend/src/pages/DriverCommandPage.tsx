@@ -289,7 +289,7 @@ export function DriverCommandPage() {
         </div>
       )}
 
-      {/* Pending Navigation Proposal Banner (Agent 8 return / Agent 9 theft relocation) */}
+      {/* Pending navigation proposal */}
       {navigation?.proposal && navigation.proposal.status === 'pending' && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[#F59E0B]/50 bg-[#F59E0B]/10 p-3">
           <div>

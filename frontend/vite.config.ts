@@ -17,7 +17,6 @@ export default defineConfig({
         manualChunks: {
           maplibre: ['maplibre-gl'],
           charts: ['recharts'],
-          flow: ['@xyflow/react'],
         },
       },
     },

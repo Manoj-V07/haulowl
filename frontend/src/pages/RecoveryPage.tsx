@@ -5,13 +5,14 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Info,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, createWebSocketUrl } from '@/lib/api';
+import { api, openWebSocket } from '@/lib/api';
 import {
   cn,
   domainLabel,
@@ -39,9 +40,11 @@ export function RecoveryPage() {
   const [selectedIncidentId, setSelectedIncidentId] = useState<string>(
     searchParams.get('incident') ?? ''
   );
+  const [selectedPlanId, setSelectedPlanId] = useState<string>('');
   const [selectedBackupIds, setSelectedBackupIds] = useState<string[]>([]);
   const [approveModalOpen, setApproveModalOpen] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [resolving, setResolving] = useState(false);
 
   const overviewQuery = useQuery({
     queryKey: ['dispatcher-overview'],
@@ -74,9 +77,7 @@ export function RecoveryPage() {
   // Live incident plan WebSocket
   useEffect(() => {
     if (!selectedIncidentId || !token) return;
-    const ws = new WebSocket(
-      createWebSocketUrl(`/incidents/${encodeURIComponent(selectedIncidentId)}/plans/ws`, token)
-    );
+    const ws = openWebSocket(`/incidents/${encodeURIComponent(selectedIncidentId)}/plans/ws`, token);
     ws.onmessage = () => {
       queryClient.invalidateQueries({ queryKey: ['incident-detail', selectedIncidentId] });
       queryClient.invalidateQueries({ queryKey: ['incidents'] });
@@ -95,22 +96,43 @@ export function RecoveryPage() {
     return list;
   }, [detail]);
 
+  useEffect(() => {
+    if (allOptions.length === 0) {
+      setSelectedPlanId('');
+      return;
+    }
+    if (!allOptions.some((o) => o.plan_id === selectedPlanId)) {
+      setSelectedPlanId(detail?.planning.recommendation?.plan_id ?? allOptions[0].plan_id);
+    }
+  }, [allOptions, detail?.planning.recommendation?.plan_id, selectedPlanId]);
+
+  const selectedPlan = useMemo(
+    () => allOptions.find((o) => o.plan_id === selectedPlanId) ?? detail?.planning.recommendation ?? null,
+    [allOptions, detail?.planning.recommendation, selectedPlanId]
+  );
+
+  const selectPrimaryPlan = (planId: string) => {
+    setSelectedPlanId(planId);
+    setSelectedBackupIds((prev) => prev.filter((id) => id !== planId));
+  };
+
   const toggleBackup = (planId: string) => {
+    if (planId === selectedPlan?.plan_id) return;
     setSelectedBackupIds((prev) =>
       prev.includes(planId) ? prev.filter((id) => id !== planId) : [...prev, planId]
     );
   };
 
   const handleApprove = async () => {
-    if (!detail?.planning.recommendation) return;
+    if (!detail || !selectedPlan) return;
     setApproving(true);
     try {
       await api.approveRecoveryPlan(
         detail.incident.incident_id,
-        detail.planning.recommendation.plan_id,
+        selectedPlan.plan_id,
         selectedBackupIds
       );
-      toast.success('Recovery plan approved. Bookings are in progress.');
+      toast.success(`Approved ${selectedPlan.workflow_type.replace(/_/g, ' ')}. Bookings are in progress.`);
       setApproveModalOpen(false);
       queryClient.invalidateQueries({ queryKey: ['incident-detail', selectedIncidentId] });
       queryClient.invalidateQueries({ queryKey: ['dispatcher-overview'] });
@@ -118,6 +140,23 @@ export function RecoveryPage() {
       toast.error(err instanceof Error ? err.message : 'Approval rejected by server');
     } finally {
       setApproving(false);
+    }
+  };
+
+  const handleResolveIncident = async () => {
+    if (!detail) return;
+    setResolving(true);
+    try {
+      const res = await api.resolveIncident(detail.incident.incident_id, 'Resolved by dispatcher');
+      toast.success(res.resumed ? 'Incident resolved — truck resumed on route.' : 'Incident resolved.');
+      queryClient.invalidateQueries({ queryKey: ['incident-detail', selectedIncidentId] });
+      queryClient.invalidateQueries({ queryKey: ['incidents'] });
+      queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+      queryClient.invalidateQueries({ queryKey: ['dispatcher-overview'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to resolve incident');
+    } finally {
+      setResolving(false);
     }
   };
 
@@ -167,7 +206,8 @@ export function RecoveryPage() {
         <div className="flex items-center gap-2 rounded-lg border border-[#F59E0B]/35 bg-[#F59E0B]/10 px-3.5 py-2 text-xs text-[#F59E0B]">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>
-            You can review recovery plans. Booking is currently unavailable.
+            You can review recovery plans and resolve incidents. Automated provider booking is unavailable because{' '}
+            <code className="font-mono-tech">HAULOWL_BOOKING_GATEWAY_URL</code> is not configured on the backend.
           </span>
         </div>
       )}
@@ -213,44 +253,80 @@ export function RecoveryPage() {
             </div>
           </div>
 
-          {/* NO_FEASIBLE_PLAN Escalation Banner */}
-          {detail.planning.escalation && (
-            <div className="rounded-[10px] border border-[#EF4444]/45 bg-[#EF4444]/10 p-4">
-              <div className="flex items-center gap-2 font-display text-sm font-bold text-[#EF4444]">
-                <XCircle className="h-5 w-5" />
-                NO FEASIBLE PLAN — Manual Dispatcher Intervention Required
-              </div>
-              <p className="mt-1.5 text-xs text-[#F1F5F9]">
-                {detail.planning.escalation.bottleneck_summary}
-              </p>
-              <div className="mt-3 flex flex-wrap gap-1.5">
-                {detail.planning.escalation.violated_constraints.map((c) => (
-                  <span
-                    key={c}
-                    className="rounded border border-[#EF4444]/40 bg-[#0B111B] px-2 py-0.5 font-mono-tech text-[10px] text-[#EF4444]"
+          {/* Escalation / Informational Dispatch Guidance */}
+          {detail.planning.escalation && (() => {
+            const isInfo = detail.planning.escalation.violated_constraints.some(
+              (c) => c === 'MANUAL_RECOVERY_DOMAIN' || c === 'ROUTE_RISK_REQUIRES_DISPATCH_REVIEW'
+            );
+            return (
+              <div
+                className={
+                  isInfo
+                    ? 'rounded-[10px] border border-[#00C8F5]/40 bg-[#00C8F5]/10 p-4'
+                    : 'rounded-[10px] border border-[#EF4444]/45 bg-[#EF4444]/10 p-4'
+                }
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    className={
+                      isInfo
+                        ? 'flex items-center gap-2 font-display text-sm font-bold text-[#00C8F5]'
+                        : 'flex items-center gap-2 font-display text-sm font-bold text-[#EF4444]'
+                    }
                   >
-                    {c}
-                  </span>
-                ))}
+                    {isInfo ? <Info className="h-5 w-5" /> : <XCircle className="h-5 w-5" />}
+                    {isInfo
+                      ? 'Manual Dispatch Guidance — Informational Alert'
+                      : 'NO FEASIBLE PLAN — Manual Dispatcher Intervention Required'}
+                  </div>
+                  {detail.incident.status !== 'CLOSED' && (
+                    <button
+                      type="button"
+                      disabled={resolving}
+                      onClick={handleResolveIncident}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#C6F64E] px-3 py-1.5 text-xs font-semibold text-[#080D14] hover:bg-[#C6F64E]/90 disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {resolving ? 'Resolving…' : 'Mark Issue Resolved'}
+                    </button>
+                  )}
+                </div>
+                <p className="mt-1.5 text-xs text-[#F1F5F9]">
+                  {isInfo
+                    ? 'Route safety delays and security alerts are coordinated directly by dispatch rather than automated tow or mechanic booking. Review the details and mark resolved once the truck can proceed.'
+                    : detail.planning.escalation.bottleneck_summary}
+                </p>
+                {!isInfo && (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {detail.planning.escalation.violated_constraints.map((c) => (
+                      <span
+                        key={c}
+                        className="rounded border border-[#EF4444]/40 bg-[#0B111B] px-2 py-0.5 font-mono-tech text-[10px] text-[#EF4444]"
+                      >
+                        {c}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {detail.planning.escalation.mitigation_options.length > 0 && (
+                  <ul className="mt-2 list-disc list-inside text-xs text-[#94A3B8]">
+                    {detail.planning.escalation.mitigation_options.map((opt, idx) => (
+                      <li key={idx}>{opt}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
-              {detail.planning.escalation.mitigation_options.length > 0 && (
-                <ul className="mt-2 list-disc list-inside text-xs text-[#94A3B8]">
-                  {detail.planning.escalation.mitigation_options.map((opt, idx) => (
-                    <li key={idx}>{opt}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
+            );
+          })()}
 
           {/* Plan Comparison Grid (Recommended vs Alternatives) */}
           {allOptions.length > 0 && (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-semibold text-[#F1F5F9]">
                   Proposed Recovery Alternatives ({allOptions.length})
                 </h2>
-                {detail.planning.recommendation && !detail.execution && (
+                {selectedPlan && !detail.execution && (
                   <button
                     type="button"
                     disabled={!bookingConfigured}
@@ -258,7 +334,9 @@ export function RecoveryPage() {
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#C6F64E] px-4 py-2 text-xs font-semibold text-[#080D14] hover:bg-[#C6F64E]/90 disabled:opacity-45"
                   >
                     <ShieldCheck className="h-4 w-4" />
-                    Approve Recommended Plan
+                    {selectedPlan.plan_id === detail.planning.recommendation?.plan_id
+                      ? 'Approve Recommended Plan'
+                      : 'Approve Selected Plan'}
                   </button>
                 )}
               </div>
@@ -267,29 +345,37 @@ export function RecoveryPage() {
                 {allOptions.map((opt, idx) => {
                   const isRecommended =
                     detail.planning.recommendation?.plan_id === opt.plan_id;
+                  const isSelected = selectedPlan?.plan_id === opt.plan_id;
                   const isBackupChecked = selectedBackupIds.includes(opt.plan_id);
                   return (
                     <div
                       key={opt.plan_id}
                       className={cn(
-                        'flex flex-col justify-between rounded-[10px] border p-4',
-                        isRecommended
-                          ? 'border-[#C6F64E]/60 bg-[#111923] shadow-[0_0_20px_rgba(198,246,78,0.08)]'
+                        'flex flex-col justify-between rounded-[10px] border p-4 transition',
+                        isSelected
+                          ? 'border-[#C6F64E]/75 bg-[#111923] shadow-[0_0_20px_rgba(198,246,78,0.1)]'
                           : 'border-[#202C39] bg-[#111923]'
                       )}
                     >
                       <div>
                         <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={cn(
-                              'rounded px-2 py-0.5 font-mono-tech text-[10px] font-bold uppercase',
-                              isRecommended
-                                ? 'bg-[#C6F64E]/20 text-[#C6F64E]'
-                                : 'bg-[#16212D] text-[#94A3B8]'
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                'rounded px-2 py-0.5 font-mono-tech text-[10px] font-bold uppercase',
+                                isRecommended
+                                  ? 'bg-[#C6F64E]/20 text-[#C6F64E]'
+                                  : 'bg-[#16212D] text-[#94A3B8]'
+                              )}
+                            >
+                              {isRecommended ? 'RECOMMENDED' : `ALTERNATIVE #${idx}`}
+                            </span>
+                            {isSelected && (
+                              <span className="rounded bg-[#00C8F5]/20 px-2 py-0.5 font-mono-tech text-[10px] font-bold uppercase text-[#00C8F5]">
+                                SELECTED
+                              </span>
                             )}
-                          >
-                            {isRecommended ? 'RECOMMENDED' : `ALTERNATIVE #${idx}`}
-                          </span>
+                          </div>
                           <span className="font-mono-tech text-xs font-semibold text-[#F1F5F9]">
                             {formatCurrencyINR(opt.total_estimated_cost_inr)}
                           </span>
@@ -333,16 +419,32 @@ export function RecoveryPage() {
                         </div>
                       </div>
 
-                      {!isRecommended && !detail.execution && (
-                        <label className="mt-3 flex cursor-pointer items-center gap-2 border-t border-[#202C39] pt-2.5 text-xs text-[#94A3B8]">
-                          <input
-                            type="checkbox"
-                            checked={isBackupChecked}
-                            onChange={() => toggleBackup(opt.plan_id)}
-                            className="accent-[#00C8F5]"
-                          />
-                          <span>Pre-approve as automated failover backup</span>
-                        </label>
+                      {!detail.execution && (
+                        <div className="mt-3 space-y-2 border-t border-[#202C39] pt-2.5">
+                          <button
+                            type="button"
+                            onClick={() => selectPrimaryPlan(opt.plan_id)}
+                            className={cn(
+                              'w-full rounded-lg border py-1.5 text-xs font-semibold transition',
+                              isSelected
+                                ? 'border-[#00C8F5]/50 bg-[#00C8F5]/15 text-[#00C8F5]'
+                                : 'border-[#202C39] bg-[#16212D] text-[#F1F5F9] hover:border-[#00C8F5]/50'
+                            )}
+                          >
+                            {isSelected ? 'Selected as Primary Plan' : 'Choose This Plan'}
+                          </button>
+                          {!isSelected && (
+                            <label className="flex cursor-pointer items-center gap-2 text-xs text-[#94A3B8]">
+                              <input
+                                type="checkbox"
+                                checked={isBackupChecked}
+                                onChange={() => toggleBackup(opt.plan_id)}
+                                className="accent-[#00C8F5]"
+                              />
+                              <span>Pre-approve as automated failover backup</span>
+                            </label>
+                          )}
+                        </div>
                       )}
                     </div>
                   );
@@ -351,7 +453,7 @@ export function RecoveryPage() {
             </div>
           )}
 
-          {/* Agent 5 Saga Execution & Dual-Workstream Closure Timeline */}
+          {/* Recovery execution and closure timeline */}
           {detail.execution && (
             <ExecutionSagaPanel execution={detail.execution} />
           )}
@@ -409,7 +511,7 @@ export function RecoveryPage() {
       <ConfirmDialog
         open={approveModalOpen}
         title="Approve Autonomous Rescue Plan"
-        description={`Confirm to book resources and allow automatic use of the ${selectedBackupIds.length} selected backup plans if needed.`}
+        description={`Confirm to book ${selectedPlan ? selectedPlan.workflow_type.replace(/_/g, ' ') : 'this plan'} (${selectedPlan ? formatCurrencyINR(selectedPlan.total_estimated_cost_inr) : ''}) and allow automatic use of ${selectedBackupIds.length} selected backup plan(s) if needed.`}
         confirmLabel="Approve and book"
         tone="lime"
         loading={approving}

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
@@ -11,6 +11,7 @@ import { useAuthStore } from '@/store/authStore';
 import {
   CORRIDOR_HUBS,
   cn,
+  estimateDeliveryWindowHours,
   formatIndianVehicleReg,
   formatRelativeTime,
   formatTimestamp,
@@ -99,6 +100,7 @@ export function TripsDispatchPage() {
   const [editDriverNotes, setEditDriverNotes] = useState('');
   const [savingRoute, setSavingRoute] = useState(false);
   const [tripCodeModal, setTripCodeModal] = useState<{ vehicleId: string; code: string } | null>(null);
+  const [deliveryManuallyEdited, setDeliveryManuallyEdited] = useState(false);
 
   const vehiclesQuery = useQuery({
     queryKey: ['vehicles'],
@@ -147,6 +149,32 @@ export function TripsDispatchPage() {
   const watchCargo = watch('cargo_category');
   const watchOriginHub = watch('origin_hub');
   const watchDestHub = watch('destination_hub');
+  const watchOriginLat = Number(watch('origin_lat'));
+  const watchOriginLng = Number(watch('origin_lng'));
+  const watchDestLat = Number(watch('dest_lat'));
+  const watchDestLng = Number(watch('dest_lng'));
+
+  const routeEstimate = useMemo(() => {
+    if (
+      [watchOriginLat, watchOriginLng, watchDestLat, watchDestLng].some((v) =>
+        Number.isNaN(v)
+      )
+    ) {
+      return { straightKm: 0, roadKm: 0, recommendedHours: 4 };
+    }
+    return estimateDeliveryWindowHours(
+      { latitude: watchOriginLat, longitude: watchOriginLng },
+      { latitude: watchDestLat, longitude: watchDestLng }
+    );
+  }, [watchOriginLat, watchOriginLng, watchDestLat, watchDestLng]);
+
+  useEffect(() => {
+    if (!deliveryManuallyEdited) {
+      setValue('delivery_hours_from_now', routeEstimate.recommendedHours, {
+        shouldValidate: true,
+      });
+    }
+  }, [deliveryManuallyEdited, routeEstimate.recommendedHours, setValue]);
   const needsThermal =
     watchBody === 'REEFER' || ['FROZEN_FOOD', 'CHILLED_FOOD', 'PHARMA'].includes(watchCargo);
 
@@ -215,7 +243,7 @@ export function TripsDispatchPage() {
 
       const originTag = vals.origin_hub.toUpperCase().replace(/[^A-Z0-9]/g, '');
       const destTag = vals.destination_hub.toUpperCase().replace(/[^A-Z0-9]/g, '');
-      await api.assignDispatcherRoute(formattedVehicleId, {
+      const assignment = await api.assignDispatcherRoute(formattedVehicleId, {
         driver_username: driverUsername,
         route_id: `${originTag}-${destTag}-${formattedVehicleId}`,
         origin: originPoint,
@@ -248,12 +276,14 @@ export function TripsDispatchPage() {
         // Route polyline[0] still places the truck on the map if separate fleet ingest token is enforced
       }
 
-      if (driverUsername) {
-        toast.success(`Trip offer sent to @${driverUsername}`);
-        setSearchParams({});
+      const offeredDriver = 'offer' in assignment ? assignment.offer?.driver_username || driverUsername : driverUsername;
+      if (offeredDriver) {
+        toast.success(`Trip offer sent to @${offeredDriver} (${formattedVehicleId})`);
+        if (driverUsername) setSearchParams({});
         queryClient.invalidateQueries({ queryKey: ['driver-accounts'] });
       } else toast.success(`Dispatched ${formattedVehicleId} (${vals.origin_hub} → ${vals.destination_hub})`);
       setCreateOpen(false);
+      setDeliveryManuallyEdited(false);
       reset();
       queryClient.invalidateQueries({ queryKey: ['vehicles'] });
       queryClient.invalidateQueries({ queryKey: ['dispatcher-overview'] });
@@ -297,7 +327,7 @@ export function TripsDispatchPage() {
       const vid = routeEditVehicle.profile.vehicle_id;
       const oTag = editOriginHub.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'ORIG';
       const dTag = editDestHub.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'DEST';
-      await api.assignDispatcherRoute(vid, {
+      const assignment = await api.assignDispatcherRoute(vid, {
         driver_username: driverUsername,
         route_id: `${oTag}-${dTag}-${vid}`,
         origin: editOriginCoord,
@@ -307,9 +337,10 @@ export function TripsDispatchPage() {
         destination_label: editDestHub,
         driver_notes: editDriverNotes.trim() || undefined,
       });
-      if (driverUsername) {
-        toast.success(`Trip offer sent to @${driverUsername}`);
-        setSearchParams({});
+      const offeredDriver = 'offer' in assignment ? assignment.offer?.driver_username || driverUsername : driverUsername;
+      if (offeredDriver) {
+        toast.success(`Trip offer sent to @${offeredDriver} (${vid})`);
+        if (driverUsername) setSearchParams({});
         queryClient.invalidateQueries({ queryKey: ['driver-accounts'] });
       } else toast.success(`Assigned trip for ${vid} (${editOriginHub} → ${editDestHub})`);
       setRouteEditVehicle(null);
@@ -430,6 +461,7 @@ export function TripsDispatchPage() {
           <button
             type="button"
             onClick={() => {
+              setDeliveryManuallyEdited(false);
               if (!getValues('profile_id')) setValue('profile_id', newProfileId());
               setCreateOpen(true);
             }}
@@ -826,15 +858,36 @@ export function TripsDispatchPage() {
               )}
 
               <div>
-                <label className="mb-1 block font-mono-tech text-[10px] text-[#94A3B8]">
-                  DELIVERY WINDOW (HOURS)
-                </label>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="block font-mono-tech text-[10px] text-[#94A3B8]">
+                    DELIVERY WINDOW (HOURS)
+                  </label>
+                  {deliveryManuallyEdited && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeliveryManuallyEdited(false);
+                        setValue('delivery_hours_from_now', routeEstimate.recommendedHours, {
+                          shouldValidate: true,
+                        });
+                      }}
+                      className="font-mono-tech text-[10px] text-[#00C8F5] hover:underline"
+                    >
+                      Auto ({routeEstimate.recommendedHours}h)
+                    </button>
+                  )}
+                </div>
                 <input
                   type="number"
                   step="0.5"
-                  {...register('delivery_hours_from_now')}
+                  {...register('delivery_hours_from_now', {
+                    onChange: () => setDeliveryManuallyEdited(true),
+                  })}
                   className="w-full rounded-lg border border-[#202C39] bg-[#0B111B] px-3 py-2 font-mono-tech text-[#F1F5F9]"
                 />
+                <p className="mt-1 font-mono-tech text-[10px] text-[#64748B]">
+                  ~{Math.round(routeEstimate.roadKm)} km road · suggested {routeEstimate.recommendedHours}h
+                </p>
               </div>
               <div>
                 <label className="mb-1 block font-mono-tech text-[10px] text-[#94A3B8]">

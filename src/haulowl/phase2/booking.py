@@ -36,3 +36,22 @@ class WebhookBookingGateway:
             )
             response.raise_for_status()
             return response.json().get("state") == "CANCELLED"
+
+
+class LocalBookingGateway:
+    """In-process booking gateway for local/demo server runs without an external webhook."""
+
+    def __init__(self) -> None:
+        self.bookings: dict[str, dict] = {}
+        self.cancelled: set[str] = set()
+
+    async def book(self, booking_id, resource_id, option):
+        self.bookings[booking_id] = {
+            "booking_id": booking_id,
+            "resource_id": resource_id,
+            "plan": option,
+        }
+
+    async def cancel(self, booking_id, resource_id):
+        self.cancelled.add(booking_id)
+        return True

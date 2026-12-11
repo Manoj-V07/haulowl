@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Linking,
   Modal,
   Pressable,
   RefreshControl,
@@ -14,6 +15,7 @@ import {
 import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import { CorridorMapCard } from '../components/CorridorMapCard';
+import { TripOfferDeclineModal } from '../components/TripOfferDeclineModal';
 import { useDriver } from '../context/DriverContext';
 import { driverApi } from '../lib/api';
 import { formatRelativeTime, formatShortTime, routeTotalKm } from '../lib/geo';
@@ -44,6 +46,7 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [autoGps, setAutoGps] = useState(false);
   const [completeOpen, setCompleteOpen] = useState(false);
+  const [declineOfferOpen, setDeclineOfferOpen] = useState(false);
   const [podRef, setPodRef] = useState('');
   const [odometerKm, setOdometerKm] = useState('');
   const [completionNotes, setCompletionNotes] = useState('');
@@ -222,6 +225,31 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
     }
   };
 
+  const handleOpenMaps = async () => {
+    const poly = activePolyline;
+    if (!poly || poly.length < 2) {
+      notify('warning', 'No active route available to open in Maps.');
+      return;
+    }
+    const origin = telemetry?.gps
+      ? `${telemetry.gps.latitude},${telemetry.gps.longitude}`
+      : `${poly[0].latitude},${poly[0].longitude}`;
+    const dest = `${poly[poly.length - 1].latitude},${poly[poly.length - 1].longitude}`;
+    const waypoints = (navigation?.waypoints ?? [])
+      .map((wp) => `${wp.location.latitude},${wp.location.longitude}`)
+      .join('|');
+    const url =
+      `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}` +
+      `&destination=${encodeURIComponent(dest)}` +
+      `&travelmode=driving` +
+      (waypoints ? `&waypoints=${encodeURIComponent(waypoints)}` : '');
+    try {
+      await Linking.openURL(url);
+    } catch {
+      notify('error', 'Unable to launch Maps on this device.');
+    }
+  };
+
   const onRefresh = async () => {
     setRefreshing(true);
     await Promise.all([refreshAll(), refreshAccount()]);
@@ -243,7 +271,7 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
           />
         }
       >
-        {/* Pending Reroute / Safety Proposal from Agents 8 & 9 */}
+        {/* Pending reroute or safety proposal */}
         {navigation?.proposal && navigation.proposal.status === 'pending' ? (
           <View style={styles.proposalBanner}>
             <View style={styles.proposalHeader}>
@@ -405,6 +433,14 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
                     </Pressable>
 
                     <Pressable
+                      style={styles.secondaryBtn}
+                      onPress={handleOpenMaps}
+                    >
+                      <Ionicons name="map-outline" size={16} color={COLORS.cyan} />
+                      <Text style={styles.secondaryBtnText}>Maps</Text>
+                    </Pressable>
+
+                    <Pressable
                       style={styles.completeBtn}
                       onPress={() => setCompleteOpen(true)}
                     >
@@ -446,14 +482,7 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
                 <Pressable
                   style={styles.secondaryBtn}
                   disabled={busyAction === 'offer'}
-                  onPress={async () => {
-                    setBusyAction('offer');
-                    try {
-                      await respondToOffer(pendingOffer.trip_id, false);
-                    } finally {
-                      setBusyAction(null);
-                    }
-                  }}
+                  onPress={() => setDeclineOfferOpen(true)}
                 >
                   <Text style={styles.secondaryBtnText}>Decline</Text>
                 </Pressable>
@@ -470,7 +499,7 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
                   }}
                 >
                   <Ionicons name="checkmark-circle" size={16} color={COLORS.bg} />
-                  <Text style={styles.completeBtnText}>Accept Trip</Text>
+                  <Text style={styles.completeBtnText}>Accept &amp; Start</Text>
                 </Pressable>
               </View>
             </View>
@@ -621,6 +650,23 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
           </View>
         </View>
       </Modal>
+
+      <TripOfferDeclineModal
+        visible={declineOfferOpen}
+        submitting={busyAction === 'offer'}
+        vehicleId={pendingOffer?.vehicle_id}
+        onClose={() => setDeclineOfferOpen(false)}
+        onSubmit={async (reason) => {
+          if (!pendingOffer) return;
+          setBusyAction('offer');
+          try {
+            await respondToOffer(pendingOffer.trip_id, false, reason);
+            setDeclineOfferOpen(false);
+          } finally {
+            setBusyAction(null);
+          }
+        }}
+      />
     </>
   );
 }

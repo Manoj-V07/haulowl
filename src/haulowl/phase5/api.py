@@ -7,8 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, Header, HTTPException, Request
 
 from haulowl.phase1.monitor import utcnow
-from haulowl.phase2.api import authorized
-from haulowl.phase2.booking import WebhookBookingGateway
+from haulowl.phase2.booking import LocalBookingGateway, WebhookBookingGateway
 from haulowl.phase4.api import create_app as create_navigation_app
 from haulowl.phase4.safety import HTTPSafetyFeed
 
@@ -46,6 +45,8 @@ def create_app(
     gateway = phase4.pop("gateway", None)
     if gateway is None and (url := os.getenv("HAULOWL_BOOKING_GATEWAY_URL")):
         gateway = WebhookBookingGateway(url, os.getenv("HAULOWL_BOOKING_GATEWAY_TOKEN", ""), timeout=booking_timeout)
+    elif gateway is None and os.getenv("HAULOWL_LOCAL_BOOKING_GATEWAY") == "1":
+        gateway = LocalBookingGateway()
     if gateway is not None:
         gateway = DurableBookingGateway(gateway, journal)
     source = phase4.pop("safety_source", None)
@@ -62,7 +63,6 @@ def create_app(
     fuel.inventory = GuardedInventory(fuel.inventory, circuit_factory(), fallback_inventory)
     navigation = app.state.navigation
     navigation.routing = GuardedNavigation(navigation.routing, circuit_factory)
-    dispatcher_token = phase4.get("dispatcher_token") or os.getenv("HAULOWL_DISPATCHER_TOKEN")
 
     @app.middleware("http")
     async def trace_request(request: Request, call_next):
@@ -113,13 +113,13 @@ def create_app(
 
     @app.get("/dispatcher/webhook-dead-letters")
     async def dead_letters(authorization: str | None = Header(default=None)):
-        if not authorized(authorization, dispatcher_token):
+        if not await app.state.dispatcher_access(authorization):
             raise HTTPException(401, "Dispatcher credentials required")
         return await asyncio.to_thread(journal.dead_letters)
 
     @app.get("/dispatcher/audit-head")
     async def audit_head(authorization: str | None = Header(default=None)):
-        if not authorized(authorization, dispatcher_token):
+        if not await app.state.dispatcher_access(authorization):
             raise HTTPException(401, "Dispatcher credentials required")
         try:
             records, digest = await asyncio.to_thread(journal.verify)

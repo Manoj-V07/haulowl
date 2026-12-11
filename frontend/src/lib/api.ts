@@ -1,6 +1,5 @@
 import { useAuthStore } from '@/store/authStore';
 import type {
-  AgentsResponse,
   AuditLogsResponse,
   CorridorPOI,
   DispatcherOverview,
@@ -15,6 +14,7 @@ import type {
   RiskAssessment,
   SafetyHazard,
   StopCard,
+  StaffRole,
   TripRoute,
   UserRole,
   VehicleOverview,
@@ -82,17 +82,35 @@ async function request<T>(
   return res.text() as unknown as T;
 }
 
+interface AuthDetails {
+  authenticated: boolean;
+  role: UserRole;
+  vehicle_id: string | null;
+  capabilities: Record<string, boolean>;
+}
+
 export const api = {
-  verifyAuth: (body: { token: string; role_hint?: UserRole; vehicle_id?: string }) =>
-    request<{
-      authenticated: boolean;
-      role: UserRole;
-      vehicle_id: string | null;
-      capabilities: Record<string, boolean>;
-    }>('/api/auth/verify', {
+  registerStaff: (body: { role: StaffRole; name: string; username: string; password: string }) =>
+    request<AuthDetails & { token: string; expires_at: number }>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(body),
-    }),
+    }, ''),
+  loginStaff: (body: { role: StaffRole; username: string; password: string }) =>
+    request<AuthDetails & { token: string; expires_at: number }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }, ''),
+  registerDriver: (body: { name: string; username: string; password: string; vehicle_id?: string }) =>
+    request<{ token: string }>('/api/auth/drivers/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }, ''),
+  logoutStaff: () => request<void>('/api/auth/logout', { method: 'POST' }),
+  verifyAuth: (body: { token: string; role_hint?: UserRole; vehicle_id?: string }) =>
+    request<AuthDetails>('/api/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }, ''),
 
   // Dispatcher Read APIs
   getDispatcherOverview: () => request<DispatcherOverview>('/api/dispatcher/overview'),
@@ -123,6 +141,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ plan_id, approved_backup_plan_ids }),
     }),
+  resolveIncident: (incidentId: string, notes?: string) =>
+    request<{ incident: unknown; resumed: boolean }>(
+      `/api/dispatcher/incidents/${encodeURIComponent(incidentId)}/resolve`,
+      { method: 'POST', body: JSON.stringify(notes ? { notes } : {}) }
+    ),
   getResources: () =>
     request<{
       generated_at: string;
@@ -130,7 +153,6 @@ export const api = {
       pois: CorridorPOI[];
       hazards: SafetyHazard[];
     }>('/api/dispatcher/resources'),
-  getAgents: () => request<AgentsResponse>('/api/dispatcher/agents'),
   getAuditLogs: (limit = 100, offset = 0) =>
     request<AuditLogsResponse>(`/api/dispatcher/audit-logs?limit=${limit}&offset=${offset}`),
   getAuditHead: () => request<{ records: number; digest: string }>('/dispatcher/audit-head'),
@@ -232,7 +254,13 @@ export const api = {
     request<Array<{
       username: string;
       name: string;
-      offer: { trip_id: string; vehicle_id: string; status: 'PENDING' | 'ACCEPTED' | 'DECLINED' } | null;
+      vehicle_id?: string | null;
+      offer: {
+        trip_id: string;
+        vehicle_id: string;
+        status: 'PENDING' | 'ACCEPTED' | 'DECLINED';
+        decline_reason?: string | null;
+      } | null;
     }>>('/api/dispatcher/drivers'),
 
   // Dispatcher Route Assignment (Origin -> Destination road-snapped)
@@ -254,7 +282,7 @@ export const api = {
       driver_notes?: string;
     }
   ) =>
-    request<{ route: TripRoute; routing_provider: string; trip: DriverTrip } | { offer: { trip_id: string } }>(
+    request<{ route: TripRoute; routing_provider: string; trip: DriverTrip } | { offer: { trip_id: string; driver_username?: string; vehicle_id?: string } }>(
       `/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/route`,
       { method: 'PUT', body: JSON.stringify(body) }
     ),
@@ -291,17 +319,12 @@ export const api = {
     }),
 };
 
-export function createWebSocketUrl(path: string, token: string): string {
-  const normalized = path.startsWith('/') ? path : `/${path}`;
-  const sep = normalized.includes('?') ? '&' : '?';
-
-  if (API_BASE_URL) {
-    const base = new URL(API_BASE_URL);
-    const wsProtocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
-    const basePath = base.pathname.replace(/\/+$/, '');
-    return `${wsProtocol}//${base.host}${basePath}${normalized}${sep}token=${encodeURIComponent(token)}`;
+export function openWebSocket(path: string, token: string): WebSocket {
+  const url = new URL(resolveApiUrl(path), window.location.origin);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (token.startsWith('staff-')) {
+    return new WebSocket(url, ['haulowl.session', token]);
   }
-
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}${normalized}${sep}token=${encodeURIComponent(token)}`;
+  url.searchParams.set('token', token);
+  return new WebSocket(url);
 }

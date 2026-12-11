@@ -59,6 +59,7 @@ export type RecoveryWorkflowType =
 export type HazardKind = 'theft' | 'blackspot' | 'crash' | 'traffic' | 'closure';
 
 export type UserRole = 'dispatcher' | 'driver' | 'fleet_operator' | 'safety_provider';
+export type StaffRole = Extract<UserRole, 'dispatcher' | 'fleet_operator'>;
 
 export interface GeoLocation {
   latitude: number;
@@ -556,38 +557,6 @@ export interface IncidentDetailResponse extends IncidentListItem {
     actor: string;
     summary: string;
   }[];
-}
-
-export interface AgentNodeStat {
-  id: string;
-  number: number;
-  name: string;
-  loop: 'Loop A' | 'Loop B';
-  role: string;
-  subscriptions: string[];
-  emits: string[];
-  operations: string[];
-  invocations: number;
-  failures: number;
-  avg_duration_ms: number | null;
-  last_outcome: string;
-  last_active_at: string | null;
-  recent_executions: Record<string, unknown>[];
-}
-
-export interface AgentsResponse {
-  generated_at: string;
-  agents: AgentNodeStat[];
-  edges: { id: string; source: string; target: string; label: string }[];
-  events: DomainEventSummary[];
-  dead_letters: {
-    event_type: string;
-    event_id: string;
-    handler_name: string;
-    error: string;
-    emitted_at: string;
-  }[];
-  recent_traces: Record<string, unknown>[];
 }
 
 export interface AuditLogsResponse {

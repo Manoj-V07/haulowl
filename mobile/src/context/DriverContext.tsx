@@ -9,9 +9,9 @@ import React, {
 } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
+  API_BASE_URL,
   ApiError,
   createDriverWebSocketUrl,
-  defaultBaseUrl,
   driverApi,
   normalizeBaseUrl,
   type DriverAccount,
@@ -45,8 +45,6 @@ interface DriverContextValue {
   accountSession: DriverAccountSession | null;
   accountData: DriverAccount | null;
   accountError: string | null;
-  draftBaseUrl: string;
-  setDraftBaseUrl: (url: string) => void;
   overview: DriverOverview | null;
   incidents: DriverIncidentItem[];
   loading: boolean;
@@ -58,7 +56,7 @@ interface DriverContextValue {
   notify: (tone: BannerNotice['tone'], message: string) => void;
   signInAccount: (next: DriverAccountSession) => Promise<void>;
   signOutAccount: () => Promise<void>;
-  respondToOffer: (tripId: string, accepted: boolean) => Promise<void>;
+  respondToOffer: (tripId: string, accepted: boolean, reason?: string) => Promise<void>;
   refreshAccount: () => Promise<void>;
   signIn: (params: SessionState & { persist?: boolean }) => Promise<void>;
   signOut: () => Promise<void>;
@@ -84,6 +82,8 @@ function describeLiveEvent(ev: LiveEvent): { tone: BannerNotice['tone']; message
       return { tone: 'info', message: 'Recovery plan generated — awaiting dispatcher approval.' };
     case 'RescueExecutionUpdated':
       return { tone: 'success', message: 'Dispatcher rescue plan updated!' };
+    case 'IncidentResolved':
+      return { tone: 'success', message: 'Issue resolved — truck resumed on route.' };
     case 'DriverWaypointsConfirmed':
       return { tone: 'success', message: 'Stop waypoints added to route guidance.' };
     default:
@@ -97,7 +97,6 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
   const [accountSession, setAccountSession] = useState<DriverAccountSession | null>(null);
   const [accountData, setAccountData] = useState<DriverAccount | null>(null);
   const [accountError, setAccountError] = useState<string | null>(null);
-  const [draftBaseUrl, setDraftBaseUrl] = useState(defaultBaseUrl());
   const [overview, setOverview] = useState<DriverOverview | null>(null);
   const [incidents, setIncidents] = useState<DriverIncidentItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -130,10 +129,9 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
       .then(([rawSession, rawAccount]) => {
         if (rawAccount) {
           const parsedAcc = JSON.parse(rawAccount) as DriverAccountSession;
-          if (parsedAcc.baseUrl && parsedAcc.token) {
-            if (__DEV__) setDraftBaseUrl(parsedAcc.baseUrl);
+          if (parsedAcc.token && normalizeBaseUrl(parsedAcc.baseUrl ?? '') === API_BASE_URL) {
             setAccountSession({
-              baseUrl: normalizeBaseUrl(parsedAcc.baseUrl),
+              baseUrl: API_BASE_URL,
               token: parsedAcc.token,
               language: parsedAcc.language === 'ta' ? 'ta' : 'en',
             });
@@ -141,13 +139,12 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
         }
         if (rawSession) {
           const parsed = JSON.parse(rawSession) as SessionState;
-          if (__DEV__ && parsed.baseUrl) setDraftBaseUrl(parsed.baseUrl);
-          if (parsed.baseUrl && parsed.vehicleId && parsed.token) {
+          if (parsed.vehicleId && parsed.token && normalizeBaseUrl(parsed.baseUrl ?? '') === API_BASE_URL) {
             currentToken.current = parsed.token;
             setLoading(true);
             setWsStatus('connecting');
             setSession({
-              baseUrl: normalizeBaseUrl(parsed.baseUrl),
+              baseUrl: API_BASE_URL,
               vehicleId: parsed.vehicleId,
               token: parsed.token,
               language: parsed.language === 'ta' ? 'ta' : 'en',
@@ -205,7 +202,6 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
       ]);
       if (params.persist !== false) await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(nextSession));
       currentToken.current = nextSession.token;
-      setDraftBaseUrl(cleanUrl);
       setOverview(ov);
       setIncidents(incs);
       setError(null);
@@ -254,7 +250,6 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
         language: next.language === 'ta' ? 'ta' : 'en',
       };
       await AsyncStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(normalized));
-      setDraftBaseUrl(normalized.baseUrl);
       setAccountSession(normalized);
       const data = await driverApi.getAccount(normalized);
       setAccountData(data);
@@ -273,22 +268,30 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
   );
 
   const respondToOffer = useCallback(
-    async (tripId: string, accepted: boolean) => {
+    async (tripId: string, accepted: boolean, reason?: string) => {
       if (!accountSession) return;
-      const updated = await driverApi.respondToOffer(accountSession, tripId, accepted);
+      const updated = await driverApi.respondToOffer(accountSession, tripId, accepted, reason);
       setAccountData(updated);
       setAccountError(null);
       if (accepted && updated.can_open_trip && updated.offer?.vehicle_id) {
+        const vid = updated.offer.vehicle_id;
         await signIn({
           baseUrl: accountSession.baseUrl,
-          vehicleId: updated.offer.vehicle_id,
+          vehicleId: vid,
           token: accountSession.token,
           language: accountSession.language,
           persist: false,
         });
-        notify('success', `Trip accepted for ${updated.offer.vehicle_id}.`);
+        await driverApi.startTrip(accountSession.baseUrl, vid, accountSession.token).catch(() => {});
+        const [ov, incs] = await Promise.all([
+          driverApi.getDriverOverview(accountSession.baseUrl, vid, accountSession.token),
+          driverApi.getDriverIncidents(accountSession.baseUrl, vid, accountSession.token),
+        ]);
+        setOverview(ov);
+        setIncidents(incs);
+        notify('success', `Trip accepted and started for ${vid}.`);
       } else if (!accepted) {
-        notify('info', 'Trip offer declined.');
+        notify('info', reason?.trim() ? `Trip declined: ${reason.trim()}` : 'Trip offer declined.');
       }
     },
     [accountSession, notify, signIn]
@@ -354,7 +357,7 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
     };
   }, [session, refreshAll]);
 
-  // Live Driver WebSocket connected to Dispatcher/Agent event bus
+  // Live driver updates from the dispatch service
   useEffect(() => {
     if (!session) return;
     let closedByUser = false;
@@ -415,8 +418,6 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
       accountSession,
       accountData,
       accountError,
-      draftBaseUrl,
-      setDraftBaseUrl,
       overview,
       incidents,
       loading,
@@ -441,7 +442,6 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
       accountSession,
       accountData,
       accountError,
-      draftBaseUrl,
       overview,
       incidents,
       loading,

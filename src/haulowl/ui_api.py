@@ -6,8 +6,11 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -17,9 +20,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, 
 from pydantic import BaseModel, Field, StrictBool
 
 from haulowl.infra.driver_accounts import DriverAccounts, password_hash
+from haulowl.infra.staff_access import StaffAccess
 from haulowl.phase1.ingestion import TextSubmission
 from haulowl.phase1.monitor import utcnow
-from haulowl.phase2.api import authorized
+from haulowl.phase2.api import authorized, dispatcher_socket_credentials
 from haulowl.phase2.models import PlanInspection, Provider
 from haulowl.phase2.seed import corridor_providers
 from haulowl.phase3.models import TripRoute
@@ -149,6 +153,19 @@ class AuthVerifyRequest(BaseModel):
     vehicle_id: str | None = None
 
 
+class StaffLogin(BaseModel):
+    role: Literal["dispatcher", "fleet_operator"]
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=512)
+
+
+class StaffRegistration(BaseModel):
+    role: Literal["dispatcher", "fleet_operator"]
+    name: str = Field(min_length=1, max_length=100, pattern=r"\S")
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=128)
+
+
 class SimulationRequest(BaseModel):
     scenario: Literal["all", "diesel_dry_van_dindigul", "bev_range_drop", "reefer_cooling_loss_with_tamper"] = "all"
     include_safety_hazards: bool = True
@@ -182,10 +199,27 @@ class DriverAccountLogin(BaseModel):
 
 class DriverRegistration(DriverAccountLogin):
     name: str = Field(min_length=1, max_length=100, pattern=r"\S")
+    vehicle_id: str | None = Field(default=None, max_length=64)
 
 
 class TripOfferDecision(BaseModel):
     accepted: StrictBool
+    reason: str | None = Field(default=None, max_length=500)
+
+
+def _format_indian_vehicle_reg(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    clean = re.sub(r"[^A-Z0-9]", "", raw.upper())
+    if not clean:
+        return None
+    match = re.match(r"^([A-Z]{1,2})(\d{1,2})?([A-Z]{1,3})?(\d{1,4})?(.*)$", clean)
+    if not match:
+        return clean
+    parts = [part for part in match.groups()[:4] if part]
+    if match.group(5):
+        parts.append(match.group(5))
+    return "-".join(parts)
 
 
 class DriverTripStartRequest(BaseModel):
@@ -219,6 +253,10 @@ class DriverTelemetryUpdateRequest(BaseModel):
 
 class DriverTokenRequest(BaseModel):
     token: str | None = Field(default=None, min_length=4, max_length=256)
+
+
+class IncidentResolveRequest(BaseModel):
+    notes: str | None = Field(default=None, max_length=500)
 
 
 class TripCodeRequest(BaseModel):
@@ -354,6 +392,8 @@ def register_ui_routes(app) -> None:
     """Attach operational UI endpoints and live event WebSockets."""
     router = APIRouter()
     accounts = DriverAccounts(app.state.incidents)
+    staff = StaffAccess(accounts)
+    app.state.staff_access = staff
     dispatch_lock = asyncio.Lock()
     if not hasattr(app.state, "simulated_vehicles"):
         app.state.simulated_vehicles = set()
@@ -436,27 +476,39 @@ def register_ui_routes(app) -> None:
     app.state.bus.subscribe("DriverRouteAssigned", _persist_route)
     app.state.bus.subscribe("TelemetryAccepted", _persist_telemetry)
 
-    def require_dispatcher(authorization: str | None = Header(default=None)):
-        token = getattr(app.state, "dispatcher_token", None)
-        if not authorized(authorization, token):
+    async def require_dispatcher(authorization: str | None = Header(default=None)):
+        if not await app.state.dispatcher_access(authorization):
             raise HTTPException(401, "Dispatcher credentials required")
 
-    def require_fleet_or_dispatcher(authorization: str | None = Header(default=None)):
-        disp = getattr(app.state, "dispatcher_token", None)
-        fleet = getattr(app.state, "fleet_ingest_token", None)
-        if authorized(authorization, disp):
+    async def require_fleet_staff(authorization: str | None = Header(default=None)):
+        if authorized(authorization, app.state.dispatcher_token):
             return "dispatcher"
-        if fleet is None or authorized(authorization, fleet):
-            return "fleet_operator"
+        if role := await staff.role_for(authorization):
+            return role
         raise HTTPException(401, "Fleet or dispatcher credentials required")
+
+    def staff_access_details(role, *, can_register_profiles=True):
+        capabilities = {"can_view_fleet": True, "can_register_profiles": can_register_profiles}
+        if role == "dispatcher":
+            capabilities.update(
+                can_approve_recovery=getattr(app.state.recovery.saga, "gateway", None) is not None,
+                can_view_audit=hasattr(app.state, "journal"),
+                can_run_simulation=True,
+            )
+        else:
+            capabilities["can_ingest_telemetry"] = True
+        return {"authenticated": True, "role": role, "vehicle_id": None, "capabilities": capabilities}
 
     def public_account(account):
         offer = account["offer"]
-        return {
+        data = {
             "username": account["username"],
             "name": account["name"],
             "offer": {key: value for key, value in offer.items() if key != "route_request"} if offer else None,
         }
+        if account.get("vehicle_id"):
+            data["vehicle_id"] = account["vehicle_id"]
+        return data
 
     async def account_for_token(authorization):
         if authorization and authorization.startswith("Bearer drv-account-"):
@@ -489,8 +541,9 @@ def register_ui_routes(app) -> None:
     @router.post("/api/auth/drivers/register", status_code=201)
     async def register_driver(body: DriverRegistration):
         username = body.username.lower()
+        vehicle_id = _format_indian_vehicle_reg(body.vehicle_id)
         token = "drv-account-" + secrets.token_urlsafe(32)
-        if not await asyncio.to_thread(accounts.register, username, body.name.strip(), body.password, token):
+        if not await asyncio.to_thread(accounts.register, username, body.name.strip(), body.password, token, vehicle_id):
             raise HTTPException(409, "That username is already registered")
         return {"token": token}
 
@@ -555,6 +608,9 @@ def register_ui_routes(app) -> None:
                 "ACCEPTED": "Trip Offer Accepted",
                 "DECLINED": "Trip Offer Declined",
             }
+            offer_msg = f"{offer.get('origin_label', 'Origin')} → {offer.get('destination_label', 'Destination')} ({offer['vehicle_id']})"
+            if offer["status"] == "DECLINED" and offer.get("decline_reason"):
+                offer_msg += f" — Declined: {offer['decline_reason']}"
             notifications.append({
                 "id": f"offer-{offer['trip_id']}",
                 "kind": "trip_offer",
@@ -565,7 +621,7 @@ def register_ui_routes(app) -> None:
                 "destination_label": offer.get("destination_label"),
                 "driver_notes": offer.get("driver_notes"),
                 "title": offer_titles.get(offer["status"], "Dispatcher Trip Update"),
-                "message": f"{offer.get('origin_label', 'Origin')} → {offer.get('destination_label', 'Destination')} ({offer['vehicle_id']})",
+                "message": offer_msg,
                 "created_at": offer.get("created_at"),
             })
 
@@ -623,8 +679,8 @@ def register_ui_routes(app) -> None:
     async def auth_config():
         driver_tokens = getattr(app.state, "driver_tokens", {}) or {}
         return {
-            "dispatcher_configured": bool(getattr(app.state, "dispatcher_token", None)),
-            "fleet_ingest_token_required": bool(getattr(app.state, "fleet_ingest_token", None)),
+            "dispatcher_configured": bool(app.state.dispatcher_token or "dispatcher" in staff.credentials),
+            "fleet_ingest_token_required": bool(app.state.fleet_ingest_token or "fleet_operator" in staff.credentials),
             "driver_vehicles_count": len(driver_tokens),
             "enrolled_driver_vehicles": sorted(driver_tokens.keys()),
             "speech_available": getattr(app.state, "stop_synthesizer", None) is not None,
@@ -632,6 +688,28 @@ def register_ui_routes(app) -> None:
             "journal_enabled": hasattr(app.state, "journal"),
             "storage_backend": os.getenv("HAULOWL_STORAGE_BACKEND", "sqlite"),
         }
+
+    @router.post("/api/auth/register", status_code=201)
+    async def register_staff(body: StaffRegistration, response: Response):
+        session = await staff.register(body.role, body.username, body.name, body.password)
+        if session is None:
+            raise HTTPException(409, "That username is already registered for this role")
+        token, expires_at = session
+        response.headers["Cache-Control"] = "no-store"
+        return {**staff_access_details(body.role), "token": token, "expires_at": expires_at}
+
+    @router.post("/api/auth/login")
+    async def login_staff(body: StaffLogin, response: Response):
+        session = await staff.login(body.role, body.username, body.password)
+        if session is None:
+            raise HTTPException(401, "Invalid username or password for this role")
+        token, expires_at = session
+        response.headers["Cache-Control"] = "no-store"
+        return {**staff_access_details(body.role), "token": token, "expires_at": expires_at}
+
+    @router.post("/api/auth/logout", status_code=204)
+    async def logout_staff(authorization: str | None = Header(default=None)):
+        await staff.logout(authorization)
 
     @router.post("/api/auth/verify")
     async def verify_auth(body: AuthVerifyRequest):
@@ -641,19 +719,15 @@ def register_ui_routes(app) -> None:
         safety = getattr(app.state, "safety_token", None)
         driver_tokens: dict[str, str] = getattr(app.state, "driver_tokens", {}) or {}
 
+        if (role := await staff.role_for(auth_header)) and body.role_hint in (None, role):
+            return staff_access_details(role)
+
         if body.role_hint in (None, "dispatcher") and authorized(auth_header, disp):
-            return {
-                "authenticated": True,
-                "role": "dispatcher",
-                "vehicle_id": None,
-                "capabilities": {
-                    "can_view_fleet": True,
-                    "can_approve_recovery": getattr(app.state.recovery.saga, "gateway", None) is not None,
-                    "can_register_profiles": fleet is None or authorized(auth_header, fleet),
-                    "can_view_audit": hasattr(app.state, "journal"),
-                    "can_run_simulation": True,
-                },
-            }
+            return staff_access_details(
+                "dispatcher",
+                can_register_profiles=(fleet is None and "fleet_operator" not in staff.credentials)
+                or authorized(auth_header, fleet),
+            )
 
         if body.role_hint in (None, "driver"):
             if body.vehicle_id:
@@ -893,13 +967,13 @@ def register_ui_routes(app) -> None:
             "journal_status": journal_meta,
         }
 
-    @router.get("/api/dispatcher/vehicles", dependencies=[Depends(require_dispatcher)])
+    @router.get("/api/dispatcher/vehicles", dependencies=[Depends(require_fleet_staff)])
     async def list_vehicles():
         now = utcnow()
         profiles = await asyncio.to_thread(app.state.incidents.list_profiles)
         return await asyncio.gather(*(_build_vehicle_record(p, now) for p in profiles))
 
-    @router.get("/api/dispatcher/vehicles/{vehicle_id}", dependencies=[Depends(require_dispatcher)])
+    @router.get("/api/dispatcher/vehicles/{vehicle_id}", dependencies=[Depends(require_fleet_staff)])
     async def get_vehicle(vehicle_id: str):
         now = utcnow()
         profile = await asyncio.to_thread(app.state.incidents.get_profile, vehicle_id)
@@ -910,8 +984,11 @@ def register_ui_routes(app) -> None:
         record["incident_history"] = [i.model_dump(mode="json") for i in reversed(all_incidents)]
         return record
 
-    @router.put("/api/dispatcher/vehicles/{vehicle_id}/route", dependencies=[Depends(require_dispatcher)])
-    async def dispatcher_assign_route(vehicle_id: str, body: DispatcherRouteAssignRequest):
+    @router.put("/api/dispatcher/vehicles/{vehicle_id}/route")
+    async def dispatcher_assign_route(vehicle_id: str, body: DispatcherRouteAssignRequest, role=Depends(require_fleet_staff)):
+        vehicle_id = vehicle_id.strip().upper()
+        if body.driver_username and role != "dispatcher":
+            raise HTTPException(403, "A dispatcher must assign a trip to a driver account")
         profile = await asyncio.to_thread(app.state.incidents.get_profile, vehicle_id)
         if profile is None:
             raise HTTPException(404, "Vehicle profile was not found")
@@ -925,9 +1002,17 @@ def register_ui_routes(app) -> None:
                     or (offer["status"] == "ACCEPTED" and active and active["trip_id"] == offer["trip_id"])
                 ):
                     raise HTTPException(409, "This vehicle already has a driver trip offer or active driver trip")
-            if not body.driver_username:
+            target_username = body.driver_username
+            if not target_username:
+                matched = next(
+                    (item for item in drivers if (item.get("vehicle_id") or "").upper() == vehicle_id),
+                    None,
+                )
+                if matched and role == "dispatcher":
+                    target_username = matched["username"]
+            if not target_username:
                 return await _activate_route(vehicle_id, body)
-            driver = next((item for item in drivers if item["username"] == body.driver_username), None)
+            driver = next((item for item in drivers if item["username"] == target_username), None)
             if driver is None:
                 raise HTTPException(404, "Driver account was not found")
             previous = driver["offer"]
@@ -939,6 +1024,7 @@ def register_ui_routes(app) -> None:
                 raise HTTPException(409, "This driver already has a pending trip offer")
             if active and active["status"] == "IN_PROGRESS":
                 raise HTTPException(409, "This vehicle already has a trip in progress")
+            offer_route = body.model_copy(update={"driver_username": target_username})
             offer = {
                 "trip_id": f"TRIP-{uuid4().hex[:10].upper()}",
                 "vehicle_id": vehicle_id,
@@ -948,7 +1034,7 @@ def register_ui_routes(app) -> None:
                 "driver_username": driver["username"],
                 "created_at": utcnow().isoformat(),
                 "status": "PENDING",
-                "route_request": body.model_dump(mode="json"),
+                "route_request": offer_route.model_dump(mode="json"),
             }
             if not await asyncio.to_thread(accounts.update_offer, driver["username"], driver["offer_json"], offer):
                 raise HTTPException(409, "Driver assignment changed. Refresh and retry.")
@@ -975,9 +1061,24 @@ def register_ui_routes(app) -> None:
                     raise HTTPException(409, "This vehicle already has a trip in progress")
                 if not active or active["trip_id"] != trip_id:
                     await _activate_route(vehicle_id, DispatcherRouteAssignRequest.model_validate(offer["route_request"]), trip_id)
-            offer = {**offer, "status": status}
+            decline_reason = body.reason.strip() if (not body.accepted and body.reason and body.reason.strip()) else None
+            offer = {**offer, "status": status, **({"decline_reason": decline_reason} if decline_reason else {})}
             if not await asyncio.to_thread(accounts.update_offer, account["username"], account["offer_json"], offer):
                 raise HTTPException(409, "Trip offer changed. Refresh and retry.")
+            if not body.accepted:
+                await app.state.bus.publish(
+                    DomainEvent(
+                        event_id=str(uuid4()),
+                        event_type="TripOfferDeclined",
+                        vehicle_id=vehicle_id,
+                        emitted_at=utcnow(),
+                        payload={
+                            "trip_id": trip_id,
+                            "driver_username": account["username"],
+                            "reason": decline_reason,
+                        },
+                    )
+                )
             return await driver_account({**account, "offer": offer})
 
     async def _activate_route(vehicle_id, body, trip_id=None):
@@ -1100,7 +1201,7 @@ def register_ui_routes(app) -> None:
             {
                 "timestamp": inc.opened_at.isoformat(),
                 "type": "INCIDENT_OPENED",
-                "actor": "Agent 1 (Vehicle Monitoring)",
+                "actor": "Vehicle monitoring",
                 "summary": f"Opened {inc.incident_domain.value}: {inc.summary}",
             }
         ]
@@ -1117,14 +1218,14 @@ def register_ui_routes(app) -> None:
                 timeline.append({
                     "timestamp": ex.updated_at.isoformat(),
                     "type": f"MILESTONE_{sig.value}",
-                    "actor": "Agent 5 (Rescue Coordination)",
+                    "actor": "Recovery coordination",
                     "summary": f"{sig.value} confirmed (ref: {ref})",
                 })
         if inc.closed_at:
             timeline.append({
                 "timestamp": inc.closed_at.isoformat(),
                 "type": "INCIDENT_CLOSED",
-                "actor": "Agent 5 (Rescue Coordination)",
+                "actor": "Recovery coordination",
                 "summary": "All required recovery milestones verified and dossier closed.",
             })
         timeline.sort(key=lambda item: item["timestamp"])
@@ -1156,7 +1257,7 @@ def register_ui_routes(app) -> None:
             "hazards": hazards,
         }
 
-    @router.get("/api/dispatcher/agents", dependencies=[Depends(require_dispatcher)])
+    @router.get("/api/dispatcher/agents", dependencies=[Depends(require_dispatcher)], include_in_schema=False)
     async def list_agents():
         now = utcnow()
         entries = []
@@ -1267,9 +1368,8 @@ def register_ui_routes(app) -> None:
         body: RoadSnapRequest,
         authorization: str | None = Header(default=None),
     ):
-        disp = getattr(app.state, "dispatcher_token", None)
         driver_tokens: dict[str, str] = getattr(app.state, "driver_tokens", {}) or {}
-        is_disp = authorized(authorization, disp)
+        is_disp = await app.state.dispatcher_access(authorization)
         is_driver = any(authorized(authorization, tok) for tok in driver_tokens.values())
         if not (is_disp or is_driver):
             raise HTTPException(401, "Dispatcher or driver credentials required")
@@ -1427,6 +1527,7 @@ def register_ui_routes(app) -> None:
                 trip["driver_start_notes"] = body.notes
         await _save_trip(trip)
         await _publish_trip_event("TripStarted", vehicle_id, trip)
+        app.state.start_route_simulation(vehicle_id)
         return {"trip": trip}
 
     @router.post("/api/driver/{vehicle_id}/trip/complete", dependencies=[Depends(lock_trip_changes), Depends(app.state.driver_access)])
@@ -1476,6 +1577,7 @@ def register_ui_routes(app) -> None:
                 log.debug("trip_complete_telemetry_skipped", exc_info=True)
 
         await _publish_trip_event("TripCompleted", vehicle_id, trip)
+        app.state.stop_route_simulation(vehicle_id)
         return {"trip": trip}
 
     @router.post("/api/driver/{vehicle_id}/report", dependencies=[Depends(app.state.driver_access)])
@@ -1501,7 +1603,72 @@ def register_ui_routes(app) -> None:
             location=location,
         )
         dispositions = await app.state.ingestion.text(submission)
+        open_incidents = await asyncio.to_thread(app.state.incidents.list_incidents, vehicle_id, False)
+        if open_incidents or body.immobilized:
+            state = sim_vehicles.get(vehicle_id)
+            if state is not None:
+                state["stopped_for_issue"] = True
+            stop_loc = location
+            if stop_loc is None:
+                vstate = app.state.monitoring.vehicles.get(vehicle_id)
+                if vstate and vstate.gps:
+                    stop_loc = vstate.gps[1]
+            if stop_loc is not None:
+                try:
+                    await app.state.ingestion.telemetry(
+                        TelemetryTick(
+                            vehicle_id=vehicle_id,
+                            timestamp=utcnow(),
+                            location=stop_loc.model_copy(update={"speed_kmh": 0.0}),
+                            ignition_on=not bool(body.immobilized),
+                        )
+                    )
+                except Exception:
+                    log.debug("stop_on_issue_tick_failed", exc_info=True)
         return {"report_id": report_id, "dispositions": dispositions}
+
+    async def _resolve_incident(incident_id: str, resolved_by: str, notes: str | None = None, expected_vehicle_id: str | None = None):
+        inc = await asyncio.to_thread(app.state.incidents.get_incident, incident_id)
+        if inc is None or (expected_vehicle_id and inc.vehicle_id != expected_vehicle_id):
+            raise HTTPException(404, "Incident was not found")
+        now = utcnow()
+        if inc.status != IncidentStatus.CLOSED:
+            inc = await asyncio.to_thread(app.state.incidents.close_incident, incident_id, now)
+        app.state.recovery.plans.pop(incident_id, None)
+        app.state.recovery.risks.pop(incident_id, None)
+        app.state.recovery.catalogs.pop(incident_id, None)
+        remaining = await asyncio.to_thread(app.state.incidents.list_incidents, inc.vehicle_id, False)
+        resumed = False
+        if not remaining:
+            state = sim_vehicles.get(inc.vehicle_id)
+            if state is not None:
+                state["stopped_for_issue"] = False
+            trip = await _get_active_trip(inc.vehicle_id)
+            session = app.state.driver_stops.sessions.get(inc.vehicle_id)
+            nav_state = await app.state.navigation.store.get(inc.vehicle_id)
+            has_route = bool((session and session.route) or (nav_state and nav_state.route))
+            if has_route and (trip is None or trip.get("status") in ("ASSIGNED", "IN_PROGRESS")):
+                app.state.start_route_simulation(inc.vehicle_id)
+                resumed = True
+        await app.state.bus.publish(
+            DomainEvent(
+                event_id=str(uuid4()),
+                event_type="IncidentResolved",
+                vehicle_id=inc.vehicle_id,
+                incident_id=incident_id,
+                emitted_at=now,
+                payload={"resolved_by": resolved_by, "notes": notes, "resumed": resumed},
+            )
+        )
+        return {"incident": inc.model_dump(mode="json"), "resumed": resumed}
+
+    @router.post("/api/driver/{vehicle_id}/incidents/{incident_id}/resolve", dependencies=[Depends(app.state.driver_access)])
+    async def driver_resolve_incident(vehicle_id: str, incident_id: str, body: IncidentResolveRequest | None = None):
+        return await _resolve_incident(incident_id, "driver", body.notes if body else None, expected_vehicle_id=vehicle_id)
+
+    @router.post("/api/dispatcher/incidents/{incident_id}/resolve", dependencies=[Depends(require_dispatcher)])
+    async def dispatcher_resolve_incident(incident_id: str, body: IncidentResolveRequest | None = None):
+        return await _resolve_incident(incident_id, "dispatcher", body.notes if body else None)
 
     @router.post("/api/driver/{vehicle_id}/telemetry", dependencies=[Depends(app.state.driver_access)])
     async def driver_send_telemetry(vehicle_id: str, body: DriverTelemetryUpdateRequest):
@@ -1626,10 +1793,8 @@ def register_ui_routes(app) -> None:
 
     @router.websocket("/api/dispatcher/ws")
     async def dispatcher_ws(websocket: WebSocket):
-        token = websocket.headers.get("authorization")
-        if not token and (qt := websocket.query_params.get("token")):
-            token = f"Bearer {qt}"
-        if not authorized(token, getattr(app.state, "dispatcher_token", None)):
+        authorization, subprotocol = dispatcher_socket_credentials(websocket)
+        if not await app.state.dispatcher_access(authorization):
             await websocket.close(code=1008)
             return
 
@@ -1655,7 +1820,7 @@ def register_ui_routes(app) -> None:
         app.state.ui_ws_listeners.add(queue)
         receive = update = None
         try:
-            await websocket.accept()
+            await websocket.accept(subprotocol=subprotocol)
             await websocket.send_json({
                 "event_type": "Connected",
                 "emitted_at": utcnow().isoformat(),
@@ -1682,5 +1847,181 @@ def register_ui_routes(app) -> None:
             if pending:
                 with CancelScope(shield=True):
                     await asyncio.gather(*pending, return_exceptions=True)
+
+    # Live route-following truck movement simulation (enabled in server runs via HAULOWL_LIVE_ROUTE_SIMULATION=1)
+    sim_vehicles: dict[str, dict[str, Any]] = {}
+
+    def _segment_distance_m(a: GeoLocation, b: GeoLocation) -> float:
+        r = 6371000.0
+        phi1, phi2 = math.radians(a.latitude), math.radians(b.latitude)
+        dphi = math.radians(b.latitude - a.latitude)
+        dlam = math.radians(b.longitude - a.longitude)
+        h = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
+        return 2 * r * math.asin(min(1.0, math.sqrt(max(0.0, h))))
+
+    def _bearing_deg(a: GeoLocation, b: GeoLocation) -> float:
+        phi1, phi2 = math.radians(a.latitude), math.radians(b.latitude)
+        dlam = math.radians(b.longitude - a.longitude)
+        y = math.sin(dlam) * math.cos(phi2)
+        x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlam)
+        return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+    def _interpolate_along_polyline(polyline: list[GeoLocation], distance_m: float) -> tuple[GeoLocation, float, float, bool]:
+        if len(polyline) < 2:
+            pt = polyline[0]
+            return pt, 0.0, 0.0, True
+        seg_lengths = [_segment_distance_m(polyline[i], polyline[i + 1]) for i in range(len(polyline) - 1)]
+        total_m = sum(seg_lengths)
+        if total_m <= 1.0 or distance_m >= total_m:
+            last = polyline[-1]
+            prev = polyline[-2]
+            return last, total_m, _bearing_deg(prev, last), True
+        remaining = max(0.0, distance_m)
+        for i, seg_len in enumerate(seg_lengths):
+            if remaining <= seg_len or i == len(seg_lengths) - 1:
+                ratio = (remaining / seg_len) if seg_len > 0 else 0.0
+                a, b = polyline[i], polyline[i + 1]
+                lat = a.latitude + (b.latitude - a.latitude) * ratio
+                lon = a.longitude + (b.longitude - a.longitude) * ratio
+                return GeoLocation(latitude=lat, longitude=lon), total_m, _bearing_deg(a, b), False
+            remaining -= seg_len
+        return polyline[-1], total_m, _bearing_deg(polyline[-2], polyline[-1]), True
+
+    def start_route_simulation(vehicle_id: str) -> None:
+        sim_vehicles.setdefault(vehicle_id, {"distance_m": 0.0, "route_id": None, "arrived": False})
+
+    def stop_route_simulation(vehicle_id: str) -> None:
+        sim_vehicles.pop(vehicle_id, None)
+
+    app.state.start_route_simulation = start_route_simulation
+    app.state.stop_route_simulation = stop_route_simulation
+
+    async def _on_route_assigned_for_sim(event):
+        vid = getattr(event, "vehicle_id", None)
+        if not vid:
+            return
+        trip = await _get_active_trip(vid)
+        if trip is None or trip.get("status") in ("ASSIGNED", "IN_PROGRESS"):
+            sim_vehicles[vid] = {"distance_m": 0.0, "route_id": getattr(event.route, "route_id", None), "arrived": False}
+
+    app.state.bus.subscribe("DriverRouteAssigned", _on_route_assigned_for_sim)
+
+    async def _seed_existing_route_simulations() -> None:
+        if hasattr(app.state.incidents, "list_profiles"):
+            profiles = await asyncio.to_thread(app.state.incidents.list_profiles)
+            for profile in profiles:
+                vid = profile.vehicle_id
+                trip = await _get_active_trip(vid)
+                session = app.state.driver_stops.sessions.get(vid)
+                nav_state = await app.state.navigation.store.get(vid)
+                route = session.route if session else (nav_state.route if nav_state else None)
+                if route and len(route.polyline) >= 2 and (trip is None or trip.get("status") in ("ASSIGNED", "IN_PROGRESS")):
+                    start_m = (nav_state.route_progress_km * 1000.0) if nav_state and nav_state.route_progress_km else 0.0
+                    sim_vehicles.setdefault(vid, {"distance_m": start_m, "route_id": route.route_id, "arrived": False})
+
+    async def _route_simulation_loop() -> None:
+        await _seed_existing_route_simulations()
+        while True:
+            await asyncio.sleep(3.0)
+            for vid in list(sim_vehicles.keys()):
+                state = sim_vehicles.get(vid)
+                if not state or state.get("arrived"):
+                    continue
+                try:
+                    trip = await _get_active_trip(vid)
+                    if trip and trip.get("status") in ("COMPLETED", "CANCELLED"):
+                        sim_vehicles.pop(vid, None)
+                        continue
+                    open_incidents = await asyncio.to_thread(app.state.incidents.list_incidents, vid, False)
+                    if open_incidents:
+                        if not state.get("stopped_for_issue"):
+                            state["stopped_for_issue"] = True
+                            vstate = app.state.monitoring.vehicles.get(vid)
+                            if vstate and vstate.gps:
+                                await app.state.ingestion.telemetry(
+                                    TelemetryTick(
+                                        vehicle_id=vid,
+                                        timestamp=utcnow(),
+                                        location=vstate.gps[1].model_copy(update={"speed_kmh": 0.0}),
+                                        ignition_on=False,
+                                    )
+                                )
+                        continue
+                    state["stopped_for_issue"] = False
+                    session = app.state.driver_stops.sessions.get(vid)
+                    nav_state = await app.state.navigation.store.get(vid)
+                    route = session.route if session else (nav_state.route if nav_state else None)
+                    if not route or len(route.polyline) < 2:
+                        continue
+                    if state.get("route_id") and state["route_id"] != route.route_id:
+                        state["distance_m"] = 0.0
+                        state["arrived"] = False
+                    state["route_id"] = route.route_id
+                    total_m = sum(_segment_distance_m(route.polyline[i], route.polyline[i + 1]) for i in range(len(route.polyline) - 1))
+                    step_m = max(350.0, total_m * 0.015)
+                    state["distance_m"] += step_m
+                    pt, _, heading, arrived = _interpolate_along_polyline(route.polyline, state["distance_m"])
+                    state["arrived"] = arrived
+
+                    profile = await asyncio.to_thread(app.state.incidents.get_profile, vid)
+                    vstate = app.state.monitoring.vehicles.get(vid)
+                    readings = vstate.readings if vstate else {}
+                    fuel = readings.get("fuel_level_liters", (None, None))[1]
+                    soc = readings.get("battery_soc_pct", (None, None))[1]
+                    rng = readings.get("estimated_range_km", (None, None))[1]
+                    temp = readings.get("cargo_temp_c", (None, None))[1]
+
+                    if profile and profile.powertrain.value == "BEV":
+                        if soc is None:
+                            soc = 82.0
+                        elif float(soc) > 25.0:
+                            soc = max(25.0, float(soc) - 0.3)
+                        if rng is None:
+                            rng = 240.0
+                        elif float(rng) > 60.0:
+                            rng = max(60.0, float(rng) - 1.2)
+                    elif profile and profile.powertrain.value == "DIESEL":
+                        if fuel is None:
+                            fuel = 135.0
+                        elif float(fuel) > 45.0:
+                            fuel = max(45.0, float(fuel) - 0.4)
+                        if rng is None:
+                            rng = 390.0
+                        elif float(rng) > 90.0:
+                            rng = max(90.0, float(rng) - 1.5)
+
+                    tick = TelemetryTick(
+                        vehicle_id=vid,
+                        timestamp=utcnow(),
+                        location=GeoLocation(
+                            latitude=round(pt.latitude, 6),
+                            longitude=round(pt.longitude, 6),
+                            speed_kmh=0.0 if arrived else 60.0,
+                            heading_deg=round(heading, 1),
+                        ),
+                        ignition_on=not arrived,
+                        fuel_level_liters=fuel,
+                        battery_soc_pct=soc,
+                        estimated_range_km=rng,
+                        cargo_temp_c=temp,
+                    )
+                    await app.state.ingestion.telemetry(tick)
+                except Exception:
+                    log.debug("route_simulation_tick_failed", exc_info=True)
+
+    if os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION") == "1":
+        previous_ui_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def ui_lifespan(lifespan_app):
+            async with previous_ui_lifespan(lifespan_app):
+                sim_task = asyncio.create_task(_route_simulation_loop())
+                try:
+                    yield
+                finally:
+                    sim_task.cancel()
+                    await asyncio.gather(sim_task, return_exceptions=True)
+
+        app.router.lifespan_context = ui_lifespan
 
     app.include_router(router)

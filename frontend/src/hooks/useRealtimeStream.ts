@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { createWebSocketUrl } from '@/lib/api';
+import { openWebSocket } from '@/lib/api';
 import { useAuthStore } from '@/store/authStore';
 
 /**
@@ -34,8 +34,7 @@ export function useRealtimeStream() {
     const connect = (isRetry = false) => {
       if (closedByUser) return;
       setWsStatus(isRetry ? 'reconnecting' : 'connecting');
-      const url = createWebSocketUrl(wsPath, token);
-      ws = new WebSocket(url);
+      ws = openWebSocket(wsPath, token);
 
       ws.onopen = () => {
         setWsStatus('connected');
@@ -58,7 +57,6 @@ export function useRealtimeStream() {
                 data.event_type.includes('Rescue')
               ) {
                 queryClient.invalidateQueries({ queryKey: ['incidents'] });
-                queryClient.invalidateQueries({ queryKey: ['agents'] });
               }
               if (
                 data.event_type.includes('Telemetry') ||

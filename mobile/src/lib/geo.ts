@@ -47,3 +47,13 @@ export function formatShortTime(iso?: string | null): string {
   if (Number.isNaN(d.getTime())) return '—';
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
+
+export function formatIndianVehicleReg(raw: string): string {
+  const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!clean) return '';
+  const match = clean.match(/^([A-Z]{1,2})(\d{1,2})?([A-Z]{1,3})?(\d{1,4})?(.*)$/);
+  if (!match) return clean;
+  const parts = [match[1], match[2], match[3], match[4]].filter(Boolean);
+  if (match[5]) parts.push(match[5]);
+  return parts.join('-');
+}

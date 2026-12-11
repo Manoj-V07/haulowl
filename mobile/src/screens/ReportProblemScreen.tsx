@@ -76,6 +76,32 @@ export function ReportProblemScreen() {
   const [immobilized, setImmobilized] = useState(true);
   const [roadsideHazard, setRoadsideHazard] = useState(true);
   const [sending, setSending] = useState(false);
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
+
+  const handleResolve = async (incidentId: string) => {
+    if (!session) return;
+    setResolvingId(incidentId);
+    try {
+      const res = await driverApi.resolveIncident(
+        session.baseUrl,
+        session.vehicleId,
+        session.token,
+        incidentId,
+        'Resolved by driver'
+      );
+      notify(
+        'success',
+        res.resumed
+          ? 'Issue marked resolved — truck is moving again.'
+          : 'Issue marked resolved.'
+      );
+      await refreshAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to resolve issue');
+    } finally {
+      setResolvingId(null);
+    }
+  };
 
   const resolveLocation = async (): Promise<GeoLocation | undefined> => {
     try {
@@ -297,6 +323,23 @@ export function ReportProblemScreen() {
                 <Text style={styles.incTime}>
                   Updated {formatRelativeTime(incident.updated_at)}
                 </Text>
+
+                {incident.status !== 'CLOSED' ? (
+                  <Pressable
+                    style={[styles.resolveBtn, resolvingId === incident.incident_id && { opacity: 0.6 }]}
+                    disabled={resolvingId === incident.incident_id}
+                    onPress={() => handleResolve(incident.incident_id)}
+                  >
+                    {resolvingId === incident.incident_id ? (
+                      <ActivityIndicator size="small" color={COLORS.bg} />
+                    ) : (
+                      <>
+                        <Ionicons name="checkmark-circle" size={16} color={COLORS.bg} />
+                        <Text style={styles.resolveBtnText}>Mark Issue Resolved</Text>
+                      </>
+                    )}
+                  </Pressable>
+                ) : null}
               </View>
             );
           })
@@ -440,4 +483,15 @@ const styles = StyleSheet.create({
   planText: { color: COLORS.cyan, fontSize: 11, fontWeight: '600', flex: 1 },
   escalateText: { color: COLORS.amber, fontSize: 11 },
   incTime: { color: COLORS.textDim, fontSize: 10 },
+  resolveBtn: {
+    marginTop: 6,
+    backgroundColor: COLORS.lime,
+    borderRadius: 8,
+    paddingVertical: 9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  resolveBtnText: { color: COLORS.bg, fontSize: 12, fontWeight: '800' },
 });
