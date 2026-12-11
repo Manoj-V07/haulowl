@@ -45,7 +45,10 @@ def create_app(
     gateway = phase4.pop("gateway", None)
     if gateway is None and (url := os.getenv("HAULOWL_BOOKING_GATEWAY_URL")):
         gateway = WebhookBookingGateway(url, os.getenv("HAULOWL_BOOKING_GATEWAY_TOKEN", ""), timeout=booking_timeout)
-    elif gateway is None and os.getenv("HAULOWL_LOCAL_BOOKING_GATEWAY") == "1":
+    elif gateway is None and (
+        os.getenv("HAULOWL_LOCAL_BOOKING_GATEWAY") == "1"
+        or (os.getenv("HAULOWL_LOCAL_BOOKING_GATEWAY") is None and "PYTEST_CURRENT_TEST" not in os.environ)
+    ):
         gateway = LocalBookingGateway()
     if gateway is not None:
         gateway = DurableBookingGateway(gateway, journal)

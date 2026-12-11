@@ -5,6 +5,7 @@ from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from haulowl.infra.incident_store import SQLiteIncidentStore
+from haulowl.infra.lock_manager import SQLiteResourceLockManager
 from haulowl.phase5.api import create_app
 from haulowl.phase5.journal import Journal
 from haulowl.phase5.observability import AuditedEventBus, TelemetryObserver
@@ -17,6 +18,7 @@ def make_test_app():
     bus = AuditedEventBus(observer)
     return create_app(
         incidents=incidents,
+        locks=SQLiteResourceLockManager(":memory:"),
         journal=journal,
         observer=observer,
         bus=bus,
@@ -744,9 +746,9 @@ def test_dispatcher_can_choose_and_approve_alternative_plan_with_local_gateway(m
         assert cfg["booking_gateway_configured"] is True
 
         deadline = (datetime.now(timezone.utc) + timedelta(hours=14)).isoformat()
-        assert client.put("/profiles/TN-66-AX-9001", headers=ingest, json={
-            "profile_id": "PROF-ALT-9001",
-            "vehicle_id": "TN-66-AX-9001",
+        assert client.put("/profiles/TN-57-DV-1042", headers=ingest, json={
+            "profile_id": "PROF-ALT-1042",
+            "vehicle_id": "TN-57-DV-1042",
             "body_type": "DRY_VAN",
             "powertrain": "DIESEL",
             "cargo": {"category": "GENERAL_DRY", "description": "Goods", "payload_weight_kg": 7000},
@@ -758,15 +760,22 @@ def test_dispatcher_can_choose_and_approve_alternative_plan_with_local_gateway(m
             "has_cargo_sensors": False,
         }).status_code == 200
         assert client.post("/telemetry", headers=ingest, json={
-            "vehicle_id": "TN-66-AX-9001",
+            "vehicle_id": "TN-57-DV-1042",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "location": {"latitude": 13.0827, "longitude": 80.2707, "speed_kmh": 0.0, "heading_deg": 180.0},
             "ignition_on": False,
-            "engine_dtc_codes": ["P0299"],
+            "fuel_level_liters": 120.0,
+        }).status_code == 200
+        assert client.post("/api/driver/TN-57-DV-1042/report", headers={"Authorization": "Bearer drv-secret-1"}, json={
+            "text": "Engine won't restart on highway shoulder",
+            "language": "en",
+            "reported_domain": "MECHANICAL_BREAKDOWN",
+            "immobilized": True,
+            "location": {"latitude": 13.0827, "longitude": 80.2707, "speed_kmh": 0.0},
         }).status_code == 200
 
         incidents = client.get("/api/dispatcher/incidents", headers=dispatcher).json()
-        inc = next(i for i in incidents if i["incident"]["vehicle_id"] == "TN-66-AX-9001")
+        inc = next(i for i in incidents if i["incident"]["vehicle_id"] == "TN-57-DV-1042")
         inc_id = inc["incident"]["incident_id"]
         detail = client.get(f"/api/dispatcher/incidents/{inc_id}", headers=dispatcher).json()
         alts = detail["planning"]["alternatives"]

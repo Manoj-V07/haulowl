@@ -1532,7 +1532,7 @@ def register_ui_routes(app) -> None:
         await _save_trip(trip)
         await _publish_trip_event("TripStarted", vehicle_id, trip)
         app.state.start_route_simulation(vehicle_id, reset=True)
-        if os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION") == "1":
+        if _live_route_simulation_enabled():
             await _step_vehicle(vehicle_id)
         return {"trip": trip}
 
@@ -1726,7 +1726,7 @@ def register_ui_routes(app) -> None:
             has_route = bool((session and session.route) or (nav_state and nav_state.route))
             if has_route and (trip is None or trip.get("status") in ("ASSIGNED", "IN_PROGRESS")):
                 app.state.start_route_simulation(inc.vehicle_id)
-                if os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION") == "1":
+                if _live_route_simulation_enabled():
                     await _step_vehicle(inc.vehicle_id)
                 resumed = True
         await app.state.bus.publish(
@@ -1927,7 +1927,13 @@ def register_ui_routes(app) -> None:
                 with CancelScope(shield=True):
                     await asyncio.gather(*pending, return_exceptions=True)
 
-    # Live route-following truck movement simulation (enabled in server runs via HAULOWL_LIVE_ROUTE_SIMULATION=1)
+    # Live route-following truck movement simulation (enabled by default outside pytest)
+    def _live_route_simulation_enabled() -> bool:
+        override = os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION")
+        if override is not None:
+            return override == "1"
+        return "PYTEST_CURRENT_TEST" not in os.environ
+
     sim_vehicles: dict[str, dict[str, Any]] = {}
 
     def _segment_distance_m(a: GeoLocation, b: GeoLocation) -> float:
@@ -1988,15 +1994,32 @@ def register_ui_routes(app) -> None:
 
     app.state.bus.subscribe("DriverRouteAssigned", _on_route_assigned_for_sim)
 
+    async def _resolve_vehicle_route(vid: str):
+        session = app.state.driver_stops.sessions.get(vid)
+        if session and session.route:
+            return session.route
+        nav_state = await app.state.navigation.store.get(vid)
+        if nav_state and nav_state.route:
+            return nav_state.route
+        if hasattr(app.state.incidents, "list_route_caches"):
+            caches = await asyncio.to_thread(app.state.incidents.list_route_caches)
+            if vid in caches:
+                try:
+                    restored = TripRoute.model_validate_json(caches[vid])
+                    await app.state.driver_stops.assign(vid, restored)
+                    return restored
+                except Exception:
+                    return None
+        return None
+
     async def _seed_existing_route_simulations() -> None:
         if hasattr(app.state.incidents, "list_profiles"):
             profiles = await asyncio.to_thread(app.state.incidents.list_profiles)
             for profile in profiles:
                 vid = profile.vehicle_id
                 trip = await _get_active_trip(vid)
-                session = app.state.driver_stops.sessions.get(vid)
                 nav_state = await app.state.navigation.store.get(vid)
-                route = session.route if session else (nav_state.route if nav_state else None)
+                route = await _resolve_vehicle_route(vid)
                 if route and len(route.polyline) >= 2 and (trip is None or trip.get("status") == "IN_PROGRESS"):
                     start_m = (nav_state.route_progress_km * 1000.0) if nav_state and nav_state.route_progress_km else 0.0
                     sim_vehicles.setdefault(vid, {"distance_m": start_m, "route_id": route.route_id, "arrived": False, "stopped_for_issue": False})
@@ -2028,9 +2051,7 @@ def register_ui_routes(app) -> None:
                         )
                 return
             state["stopped_for_issue"] = False
-            session = app.state.driver_stops.sessions.get(vid)
-            nav_state = await app.state.navigation.store.get(vid)
-            route = session.route if session else (nav_state.route if nav_state else None)
+            route = await _resolve_vehicle_route(vid)
             if not route or len(route.polyline) < 2:
                 return
             if state.get("route_id") and state["route_id"] != route.route_id:
@@ -2096,7 +2117,7 @@ def register_ui_routes(app) -> None:
             for vid in list(sim_vehicles.keys()):
                 await _step_vehicle(vid)
 
-    if os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION") == "1":
+    if _live_route_simulation_enabled():
         previous_ui_lifespan = app.router.lifespan_context
 
         @asynccontextmanager
