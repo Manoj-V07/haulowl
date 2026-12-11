@@ -733,21 +733,40 @@ def test_driver_report_stops_truck_and_resolve_resumes_trip(monkeypatch):
 
 
 def test_dispatcher_can_choose_and_approve_alternative_plan_with_local_gateway(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
     monkeypatch.setenv("HAULOWL_LOCAL_BOOKING_GATEWAY", "1")
     dispatcher = {"Authorization": "Bearer disp-secret"}
+    ingest = {"Authorization": "Bearer ingest-secret"}
 
     with TestClient(make_test_app()) as client:
         cfg = client.get("/api/auth/config").json()
         assert cfg["booking_gateway_configured"] is True
 
-        sim = client.post("/api/simulation/run", headers=dispatcher, json={
-            "scenario": "diesel_dry_van_dindigul",
-            "include_safety_hazards": False,
-            "assign_routes": True,
-        })
-        assert sim.status_code == 200
+        deadline = (datetime.now(timezone.utc) + timedelta(hours=14)).isoformat()
+        assert client.put("/profiles/TN-66-AX-9001", headers=ingest, json={
+            "profile_id": "PROF-ALT-9001",
+            "vehicle_id": "TN-66-AX-9001",
+            "body_type": "DRY_VAN",
+            "powertrain": "DIESEL",
+            "cargo": {"category": "GENERAL_DRY", "description": "Goods", "payload_weight_kg": 7000},
+            "dimensions_weight": {"height_m": 3.5, "width_m": 2.4, "length_m": 9.0, "loaded_gvw_kg": 16000, "axle_count": 3},
+            "delivery_deadline": deadline,
+            "safety_reserve": {"min_range_reserve_km": 30},
+            "charger_connectors": [],
+            "preferred_language": "en",
+            "has_cargo_sensors": False,
+        }).status_code == 200
+        assert client.post("/telemetry", headers=ingest, json={
+            "vehicle_id": "TN-66-AX-9001",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "location": {"latitude": 13.0827, "longitude": 80.2707, "speed_kmh": 0.0, "heading_deg": 180.0},
+            "ignition_on": False,
+            "engine_dtc_codes": ["P0299"],
+        }).status_code == 200
+
         incidents = client.get("/api/dispatcher/incidents", headers=dispatcher).json()
-        inc = next(i for i in incidents if i["incident"]["vehicle_id"] == "TN-57-DV-1042")
+        inc = next(i for i in incidents if i["incident"]["vehicle_id"] == "TN-66-AX-9001")
         inc_id = inc["incident"]["incident_id"]
         detail = client.get(f"/api/dispatcher/incidents/{inc_id}", headers=dispatcher).json()
         alts = detail["planning"]["alternatives"]
@@ -762,3 +781,73 @@ def test_dispatcher_can_choose_and_approve_alternative_plan_with_local_gateway(m
         assert approved.status_code == 200, approved.text
         assert approved.json()["plan_id"] == chosen
         assert len(approved.json()["bookings"]) >= 1
+
+
+def test_start_trip_moves_along_path_and_driver_or_dispatcher_can_cancel(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    async def snap(points):
+        return points, "test"
+
+    monkeypatch.setattr("haulowl.ui_api.snap_waypoints_to_road", snap)
+    monkeypatch.setenv("HAULOWL_LIVE_ROUTE_SIMULATION", "1")
+    dispatcher = {"Authorization": "Bearer disp-secret"}
+    ingest = {"Authorization": "Bearer ingest-secret"}
+
+    with TestClient(make_test_app()) as client:
+        reg = client.post("/api/auth/drivers/register", json={
+            "name": "Karthik",
+            "username": "karthik",
+            "password": "strong-password-1",
+            "vehicle_id": "TN-22-CD-1111",
+        })
+        assert reg.status_code == 201
+        driver_headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+        deadline = (datetime.now(timezone.utc) + timedelta(hours=6)).isoformat()
+        assert client.put("/profiles/TN-22-CD-1111", headers=ingest, json={
+            "profile_id": "PROF-KARTHIK",
+            "vehicle_id": "TN-22-CD-1111",
+            "body_type": "DRY_VAN",
+            "powertrain": "DIESEL",
+            "cargo": {"category": "GENERAL_DRY", "description": "Goods", "payload_weight_kg": 7000},
+            "dimensions_weight": {"height_m": 3.5, "width_m": 2.4, "length_m": 9.0, "loaded_gvw_kg": 16000, "axle_count": 3},
+            "delivery_deadline": deadline,
+            "safety_reserve": {"min_range_reserve_km": 30},
+            "charger_connectors": [],
+            "preferred_language": "en",
+            "has_cargo_sensors": False,
+        }).status_code == 200
+
+        route_payload = {
+            "route_id": "CHN-VLR-1111",
+            "origin": {"latitude": 13.0827, "longitude": 80.2707},
+            "destination": {"latitude": 12.9165, "longitude": 79.1325},
+        }
+        assigned = client.put("/api/dispatcher/vehicles/TN-22-CD-1111/route", headers=dispatcher, json=route_payload)
+        trip_id = assigned.json()["offer"]["trip_id"]
+        assert client.post(f"/api/driver-account/offers/{trip_id}/decision", headers=driver_headers, json={"accepted": True}).status_code == 200
+
+        # Before Start Trip: still ASSIGNED and no movement tick emitted yet
+        ov_before = client.get("/api/driver/TN-22-CD-1111/overview", headers=driver_headers).json()
+        assert ov_before["active_trip"]["status"] == "ASSIGNED"
+
+        # Start Trip -> immediately moves truck along route
+        assert client.post("/api/driver/TN-22-CD-1111/trip/start", headers=driver_headers).status_code == 200
+        ov_started = client.get("/api/driver/TN-22-CD-1111/overview", headers=driver_headers).json()
+        assert ov_started["active_trip"]["status"] == "IN_PROGRESS"
+        assert ov_started["telemetry"]["gps"]["speed_kmh"] == 60.0
+        assert ov_started["telemetry"]["gps"]["longitude"] < 80.2707
+
+        # Driver cancels trip
+        drv_cancel = client.post("/api/driver/TN-22-CD-1111/trip/cancel", headers=driver_headers, json={"reason": "Vehicle issue"})
+        assert drv_cancel.status_code == 200, drv_cancel.text
+        assert drv_cancel.json()["cancelled"] is True
+        assert drv_cancel.json()["trip"]["status"] == "CANCELLED"
+
+        # Dispatcher assigns another trip and cancels it before completion
+        assigned2 = client.put("/api/dispatcher/vehicles/TN-22-CD-1111/route", headers=dispatcher, json=route_payload)
+        assert assigned2.status_code == 200
+        disp_cancel = client.post("/api/dispatcher/vehicles/TN-22-CD-1111/trip/cancel", headers=dispatcher, json={"reason": "Customer cancelled"})
+        assert disp_cancel.status_code == 200, disp_cancel.text
+        assert disp_cancel.json()["cancelled"] is True

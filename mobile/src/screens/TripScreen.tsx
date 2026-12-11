@@ -46,6 +46,8 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [autoGps, setAutoGps] = useState(false);
   const [completeOpen, setCompleteOpen] = useState(false);
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
   const [declineOfferOpen, setDeclineOfferOpen] = useState(false);
   const [podRef, setPodRef] = useState('');
   const [odometerKm, setOdometerKm] = useState('');
@@ -200,6 +202,28 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
       await refreshAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Could not complete trip');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCancelTrip = async () => {
+    if (!session) return;
+    setBusyAction('cancel');
+    try {
+      await driverApi.cancelTrip(session.baseUrl, session.vehicleId, session.token, cancelReason);
+      setCancelOpen(false);
+      setCancelReason('');
+      setAutoGps(false);
+      notify('info', 'Trip cancelled.');
+      if (session.accountTrip || session.tripCodeSession) {
+        await refreshAccount();
+        await signOut();
+        return;
+      }
+      await refreshAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not cancel trip');
     } finally {
       setBusyAction(null);
     }
@@ -423,40 +447,56 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
                       <Ionicons name="map-outline" size={16} color={COLORS.cyan} />
                       <Text style={styles.secondaryBtnText}>Maps</Text>
                     </Pressable>
+                    <Pressable
+                      style={styles.cancelTripBtn}
+                      onPress={() => setCancelOpen(true)}
+                    >
+                      <Ionicons name="close-circle-outline" size={16} color={COLORS.red} />
+                      <Text style={styles.cancelTripBtnText}>Cancel</Text>
+                    </Pressable>
                   </View>
                 ) : (
-                  <View style={styles.inProgressActions}>
-                    <Pressable
-                      style={styles.secondaryBtn}
-                      onPress={() => handleSendGpsPing(false)}
-                      disabled={busyAction === 'gps'}
-                    >
-                      {busyAction === 'gps' ? (
-                        <ActivityIndicator size="small" color={COLORS.cyan} />
-                      ) : (
-                        <>
-                          <Ionicons name="locate" size={16} color={COLORS.cyan} />
-                          <Text style={styles.secondaryBtnText}>Send GPS Ping</Text>
-                        </>
-                      )}
-                    </Pressable>
+                  <>
+                    <View style={styles.inProgressActions}>
+                      <Pressable
+                        style={styles.secondaryBtn}
+                        onPress={() => handleSendGpsPing(false)}
+                        disabled={busyAction === 'gps'}
+                      >
+                        {busyAction === 'gps' ? (
+                          <ActivityIndicator size="small" color={COLORS.cyan} />
+                        ) : (
+                          <>
+                            <Ionicons name="locate" size={16} color={COLORS.cyan} />
+                            <Text style={styles.secondaryBtnText}>Send GPS Ping</Text>
+                          </>
+                        )}
+                      </Pressable>
 
-                    <Pressable
-                      style={styles.secondaryBtn}
-                      onPress={handleOpenMaps}
-                    >
-                      <Ionicons name="map-outline" size={16} color={COLORS.cyan} />
-                      <Text style={styles.secondaryBtnText}>Maps</Text>
-                    </Pressable>
+                      <Pressable
+                        style={styles.secondaryBtn}
+                        onPress={handleOpenMaps}
+                      >
+                        <Ionicons name="map-outline" size={16} color={COLORS.cyan} />
+                        <Text style={styles.secondaryBtnText}>Maps</Text>
+                      </Pressable>
 
+                      <Pressable
+                        style={styles.completeBtn}
+                        onPress={() => setCompleteOpen(true)}
+                      >
+                        <Ionicons name="checkmark-done" size={16} color={COLORS.bg} />
+                        <Text style={styles.completeBtnText}>Complete Trip</Text>
+                      </Pressable>
+                    </View>
                     <Pressable
-                      style={styles.completeBtn}
-                      onPress={() => setCompleteOpen(true)}
+                      style={styles.cancelTripRowBtn}
+                      onPress={() => setCancelOpen(true)}
                     >
-                      <Ionicons name="checkmark-done" size={16} color={COLORS.bg} />
-                      <Text style={styles.completeBtnText}>Complete Trip</Text>
+                      <Ionicons name="close-circle-outline" size={15} color={COLORS.red} />
+                      <Text style={styles.cancelTripBtnText}>Cancel Trip</Text>
                     </Pressable>
-                  </View>
+                  </>
                 )}
 
                 {tripStatus === 'IN_PROGRESS' ? (
@@ -660,6 +700,54 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
         </View>
       </Modal>
 
+      <Modal
+        visible={cancelOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCancelOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Cancel Active Trip</Text>
+              <Pressable onPress={() => setCancelOpen(false)}>
+                <Ionicons name="close" size={22} color={COLORS.textMuted} />
+              </Pressable>
+            </View>
+            <Text style={styles.modalDesc}>
+              This will cancel the trip and notify the dispatcher immediately.
+            </Text>
+            <Text style={styles.inputLabel}>REASON (OPTIONAL)</Text>
+            <TextInput
+              value={cancelReason}
+              onChangeText={setCancelReason}
+              placeholder="e.g. Load cancelled or vehicle unavailable"
+              placeholderTextColor={COLORS.textDim}
+              style={styles.modalInput}
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                style={styles.modalCancel}
+                onPress={() => setCancelOpen(false)}
+              >
+                <Text style={styles.declineText}>Keep Trip</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.modalSubmit, { backgroundColor: COLORS.red }]}
+                disabled={busyAction === 'cancel'}
+                onPress={handleCancelTrip}
+              >
+                {busyAction === 'cancel' ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text style={{ color: '#FFFFFF', fontWeight: '800', fontSize: 13 }}>Confirm Cancel</Text>
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       <TripOfferDeclineModal
         visible={declineOfferOpen}
         submitting={busyAction === 'offer'}
@@ -705,6 +793,30 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   declineText: { color: COLORS.textMuted, fontSize: 12, fontWeight: '700' },
+  cancelTripBtn: {
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.45)',
+    backgroundColor: 'rgba(239, 68, 68, 0.1)',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  cancelTripRowBtn: {
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.4)',
+    backgroundColor: 'rgba(239, 68, 68, 0.08)',
+    borderRadius: 10,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  cancelTripBtnText: { color: COLORS.red, fontSize: 12, fontWeight: '700' },
   acceptBtn: {
     flex: 1,
     backgroundColor: COLORS.lime,

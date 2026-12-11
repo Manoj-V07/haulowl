@@ -259,6 +259,10 @@ class IncidentResolveRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=500)
 
 
+class TripCancelRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class TripCodeRequest(BaseModel):
     vehicle_id: str = Field(min_length=1, max_length=128)
     trip_code: str = Field(min_length=1, max_length=32)
@@ -1527,8 +1531,82 @@ def register_ui_routes(app) -> None:
                 trip["driver_start_notes"] = body.notes
         await _save_trip(trip)
         await _publish_trip_event("TripStarted", vehicle_id, trip)
-        app.state.start_route_simulation(vehicle_id)
+        app.state.start_route_simulation(vehicle_id, reset=True)
+        if os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION") == "1":
+            await _step_vehicle(vehicle_id)
         return {"trip": trip}
+
+    async def _cancel_active_trip(vehicle_id: str, cancelled_by: str, reason: str | None = None):
+        now_iso = utcnow().isoformat()
+        clean_reason = reason.strip() if reason and reason.strip() else None
+        trip = await _get_active_trip(vehicle_id)
+        drivers = await asyncio.to_thread(accounts.list)
+        if trip is None:
+            pending_driver = next(
+                (
+                    d for d in drivers
+                    if d["offer"] and d["offer"]["vehicle_id"] == vehicle_id and d["offer"]["status"] == "PENDING"
+                ),
+                None,
+            )
+            if pending_driver is None:
+                raise HTTPException(409, "No active trip or pending offer to cancel")
+            updated_offer = {
+                **pending_driver["offer"],
+                "status": "CANCELLED",
+                "cancelled_at": now_iso,
+                "cancelled_by": cancelled_by,
+                **({"cancellation_reason": clean_reason} if clean_reason else {}),
+            }
+            if not await asyncio.to_thread(
+                accounts.update_offer, pending_driver["username"], pending_driver["offer_json"], updated_offer
+            ):
+                raise HTTPException(409, "Offer state changed. Refresh and retry.")
+            await _publish_trip_event("TripCancelled", vehicle_id, {
+                "trip_id": updated_offer["trip_id"],
+                "vehicle_id": vehicle_id,
+                "status": "CANCELLED",
+                "cancelled_at": now_iso,
+                "cancelled_by": cancelled_by,
+                "cancellation_reason": clean_reason,
+            })
+            return {"cancelled": True, "trip": None, "offer": public_account({**pending_driver, "offer": updated_offer})["offer"]}
+
+        trip["status"] = "CANCELLED"
+        trip["cancelled_at"] = now_iso
+        trip["cancelled_by"] = cancelled_by
+        if clean_reason:
+            trip["cancellation_reason"] = clean_reason
+        await _save_trip(trip)
+        app.state.stop_route_simulation(vehicle_id)
+        app.state.driver_stops.sessions.pop(vehicle_id, None)
+        for driver in drivers:
+            offer = driver["offer"]
+            if offer and offer["trip_id"] == trip["trip_id"] and offer["status"] in ("PENDING", "ACCEPTED"):
+                updated_offer = {
+                    **offer,
+                    "status": "CANCELLED",
+                    "cancelled_at": now_iso,
+                    "cancelled_by": cancelled_by,
+                    **({"cancellation_reason": clean_reason} if clean_reason else {}),
+                }
+                await asyncio.to_thread(accounts.update_offer, driver["username"], driver["offer_json"], updated_offer)
+        await _publish_trip_event("TripCancelled", vehicle_id, trip)
+        return {"cancelled": True, "trip": trip}
+
+    @router.post("/api/dispatcher/vehicles/{vehicle_id}/trip/cancel", dependencies=[Depends(lock_trip_changes), Depends(require_dispatcher)])
+    async def dispatcher_cancel_trip(vehicle_id: str, body: TripCancelRequest | None = None):
+        profile = await asyncio.to_thread(app.state.incidents.get_profile, vehicle_id)
+        if profile is None:
+            raise HTTPException(404, "Shipment profile was not found")
+        return await _cancel_active_trip(vehicle_id, "dispatcher", body.reason if body else None)
+
+    @router.post("/api/driver/{vehicle_id}/trip/cancel", dependencies=[Depends(lock_trip_changes), Depends(app.state.driver_access)])
+    async def driver_cancel_trip(vehicle_id: str, body: TripCancelRequest | None = None):
+        profile = await asyncio.to_thread(app.state.incidents.get_profile, vehicle_id)
+        if profile is None:
+            raise HTTPException(404, "Shipment profile was not found")
+        return await _cancel_active_trip(vehicle_id, "driver", body.reason if body else None)
 
     @router.post("/api/driver/{vehicle_id}/trip/complete", dependencies=[Depends(lock_trip_changes), Depends(app.state.driver_access)])
     async def driver_complete_trip(vehicle_id: str, body: DriverTripCompleteRequest | None = None):
@@ -1605,14 +1683,13 @@ def register_ui_routes(app) -> None:
         dispositions = await app.state.ingestion.text(submission)
         open_incidents = await asyncio.to_thread(app.state.incidents.list_incidents, vehicle_id, False)
         if open_incidents or body.immobilized:
-            state = sim_vehicles.get(vehicle_id)
-            if state is not None:
-                state["stopped_for_issue"] = True
-            stop_loc = location
-            if stop_loc is None:
-                vstate = app.state.monitoring.vehicles.get(vehicle_id)
-                if vstate and vstate.gps:
-                    stop_loc = vstate.gps[1]
+            state = sim_vehicles.setdefault(
+                vehicle_id, {"distance_m": 0.0, "route_id": None, "arrived": False}
+            )
+            state["stopped_for_issue"] = True
+            vstate = app.state.monitoring.vehicles.get(vehicle_id)
+            # Keep simulated truck stopped at its current map path location instead of phone GPS
+            stop_loc = (vstate.gps[1] if vstate and vstate.gps else None) or location
             if stop_loc is not None:
                 try:
                     await app.state.ingestion.telemetry(
@@ -1649,6 +1726,8 @@ def register_ui_routes(app) -> None:
             has_route = bool((session and session.route) or (nav_state and nav_state.route))
             if has_route and (trip is None or trip.get("status") in ("ASSIGNED", "IN_PROGRESS")):
                 app.state.start_route_simulation(inc.vehicle_id)
+                if os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION") == "1":
+                    await _step_vehicle(inc.vehicle_id)
                 resumed = True
         await app.state.bus.publish(
             DomainEvent(
@@ -1887,8 +1966,11 @@ def register_ui_routes(app) -> None:
             remaining -= seg_len
         return polyline[-1], total_m, _bearing_deg(polyline[-2], polyline[-1]), True
 
-    def start_route_simulation(vehicle_id: str) -> None:
-        sim_vehicles.setdefault(vehicle_id, {"distance_m": 0.0, "route_id": None, "arrived": False})
+    def start_route_simulation(vehicle_id: str, reset: bool = False) -> None:
+        if reset:
+            sim_vehicles[vehicle_id] = {"distance_m": 0.0, "route_id": None, "arrived": False, "stopped_for_issue": False}
+        else:
+            sim_vehicles.setdefault(vehicle_id, {"distance_m": 0.0, "route_id": None, "arrived": False, "stopped_for_issue": False})
 
     def stop_route_simulation(vehicle_id: str) -> None:
         sim_vehicles.pop(vehicle_id, None)
@@ -1902,7 +1984,7 @@ def register_ui_routes(app) -> None:
             return
         trip = await _get_active_trip(vid)
         if trip is None or trip.get("status") == "IN_PROGRESS":
-            sim_vehicles[vid] = {"distance_m": 0.0, "route_id": getattr(event.route, "route_id", None), "arrived": False}
+            sim_vehicles[vid] = {"distance_m": 0.0, "route_id": getattr(event.route, "route_id", None), "arrived": False, "stopped_for_issue": False}
 
     app.state.bus.subscribe("DriverRouteAssigned", _on_route_assigned_for_sim)
 
@@ -1917,99 +1999,102 @@ def register_ui_routes(app) -> None:
                 route = session.route if session else (nav_state.route if nav_state else None)
                 if route and len(route.polyline) >= 2 and (trip is None or trip.get("status") == "IN_PROGRESS"):
                     start_m = (nav_state.route_progress_km * 1000.0) if nav_state and nav_state.route_progress_km else 0.0
-                    sim_vehicles.setdefault(vid, {"distance_m": start_m, "route_id": route.route_id, "arrived": False})
+                    sim_vehicles.setdefault(vid, {"distance_m": start_m, "route_id": route.route_id, "arrived": False, "stopped_for_issue": False})
+
+    async def _step_vehicle(vid: str) -> None:
+        state = sim_vehicles.get(vid)
+        if not state or state.get("arrived"):
+            return
+        try:
+            trip = await _get_active_trip(vid)
+            if trip and trip.get("status") in ("COMPLETED", "CANCELLED"):
+                sim_vehicles.pop(vid, None)
+                return
+            if trip and trip.get("status") == "ASSIGNED":
+                return
+            open_incidents = await asyncio.to_thread(app.state.incidents.list_incidents, vid, False)
+            if open_incidents:
+                if not state.get("stopped_for_issue"):
+                    state["stopped_for_issue"] = True
+                    vstate = app.state.monitoring.vehicles.get(vid)
+                    if vstate and vstate.gps:
+                        await app.state.ingestion.telemetry(
+                            TelemetryTick(
+                                vehicle_id=vid,
+                                timestamp=utcnow(),
+                                location=vstate.gps[1].model_copy(update={"speed_kmh": 0.0}),
+                                ignition_on=False,
+                            )
+                        )
+                return
+            state["stopped_for_issue"] = False
+            session = app.state.driver_stops.sessions.get(vid)
+            nav_state = await app.state.navigation.store.get(vid)
+            route = session.route if session else (nav_state.route if nav_state else None)
+            if not route or len(route.polyline) < 2:
+                return
+            if state.get("route_id") and state["route_id"] != route.route_id:
+                state["distance_m"] = 0.0
+                state["arrived"] = False
+            state["route_id"] = route.route_id
+            total_m = sum(_segment_distance_m(route.polyline[i], route.polyline[i + 1]) for i in range(len(route.polyline) - 1))
+            step_m = max(350.0, total_m * 0.015)
+            state["distance_m"] += step_m
+            pt, _, heading, arrived = _interpolate_along_polyline(route.polyline, state["distance_m"])
+            state["arrived"] = arrived
+
+            profile = await asyncio.to_thread(app.state.incidents.get_profile, vid)
+            vstate = app.state.monitoring.vehicles.get(vid)
+            readings = vstate.readings if vstate else {}
+            fuel = readings.get("fuel_level_liters", (None, None))[1]
+            soc = readings.get("battery_soc_pct", (None, None))[1]
+            rng = readings.get("estimated_range_km", (None, None))[1]
+            temp = readings.get("cargo_temp_c", (None, None))[1]
+
+            if profile and profile.powertrain.value == "BEV":
+                if soc is None:
+                    soc = 82.0
+                elif float(soc) > 25.0:
+                    soc = max(25.0, float(soc) - 0.3)
+                if rng is None:
+                    rng = 240.0
+                elif float(rng) > 60.0:
+                    rng = max(60.0, float(rng) - 1.2)
+            elif profile and profile.powertrain.value == "DIESEL":
+                if fuel is None:
+                    fuel = 135.0
+                elif float(fuel) > 45.0:
+                    fuel = max(45.0, float(fuel) - 0.4)
+                if rng is None:
+                    rng = 390.0
+                elif float(rng) > 90.0:
+                    rng = max(90.0, float(rng) - 1.5)
+
+            tick = TelemetryTick(
+                vehicle_id=vid,
+                timestamp=utcnow(),
+                location=GeoLocation(
+                    latitude=round(pt.latitude, 6),
+                    longitude=round(pt.longitude, 6),
+                    speed_kmh=0.0 if arrived else 60.0,
+                    heading_deg=round(heading, 1),
+                ),
+                ignition_on=not arrived,
+                fuel_level_liters=fuel,
+                battery_soc_pct=soc,
+                estimated_range_km=rng,
+                cargo_temp_c=temp,
+            )
+            await app.state.ingestion.telemetry(tick)
+        except Exception:
+            log.debug("route_simulation_tick_failed", exc_info=True)
 
     async def _route_simulation_loop() -> None:
         await _seed_existing_route_simulations()
         while True:
             await asyncio.sleep(3.0)
             for vid in list(sim_vehicles.keys()):
-                state = sim_vehicles.get(vid)
-                if not state or state.get("arrived"):
-                    continue
-                try:
-                    trip = await _get_active_trip(vid)
-                    if trip and trip.get("status") in ("COMPLETED", "CANCELLED"):
-                        sim_vehicles.pop(vid, None)
-                        continue
-                    if trip and trip.get("status") == "ASSIGNED":
-                        continue
-                    open_incidents = await asyncio.to_thread(app.state.incidents.list_incidents, vid, False)
-                    if open_incidents:
-                        if not state.get("stopped_for_issue"):
-                            state["stopped_for_issue"] = True
-                            vstate = app.state.monitoring.vehicles.get(vid)
-                            if vstate and vstate.gps:
-                                await app.state.ingestion.telemetry(
-                                    TelemetryTick(
-                                        vehicle_id=vid,
-                                        timestamp=utcnow(),
-                                        location=vstate.gps[1].model_copy(update={"speed_kmh": 0.0}),
-                                        ignition_on=False,
-                                    )
-                                )
-                        continue
-                    state["stopped_for_issue"] = False
-                    session = app.state.driver_stops.sessions.get(vid)
-                    nav_state = await app.state.navigation.store.get(vid)
-                    route = session.route if session else (nav_state.route if nav_state else None)
-                    if not route or len(route.polyline) < 2:
-                        continue
-                    if state.get("route_id") and state["route_id"] != route.route_id:
-                        state["distance_m"] = 0.0
-                        state["arrived"] = False
-                    state["route_id"] = route.route_id
-                    total_m = sum(_segment_distance_m(route.polyline[i], route.polyline[i + 1]) for i in range(len(route.polyline) - 1))
-                    step_m = max(350.0, total_m * 0.015)
-                    state["distance_m"] += step_m
-                    pt, _, heading, arrived = _interpolate_along_polyline(route.polyline, state["distance_m"])
-                    state["arrived"] = arrived
-
-                    profile = await asyncio.to_thread(app.state.incidents.get_profile, vid)
-                    vstate = app.state.monitoring.vehicles.get(vid)
-                    readings = vstate.readings if vstate else {}
-                    fuel = readings.get("fuel_level_liters", (None, None))[1]
-                    soc = readings.get("battery_soc_pct", (None, None))[1]
-                    rng = readings.get("estimated_range_km", (None, None))[1]
-                    temp = readings.get("cargo_temp_c", (None, None))[1]
-
-                    if profile and profile.powertrain.value == "BEV":
-                        if soc is None:
-                            soc = 82.0
-                        elif float(soc) > 25.0:
-                            soc = max(25.0, float(soc) - 0.3)
-                        if rng is None:
-                            rng = 240.0
-                        elif float(rng) > 60.0:
-                            rng = max(60.0, float(rng) - 1.2)
-                    elif profile and profile.powertrain.value == "DIESEL":
-                        if fuel is None:
-                            fuel = 135.0
-                        elif float(fuel) > 45.0:
-                            fuel = max(45.0, float(fuel) - 0.4)
-                        if rng is None:
-                            rng = 390.0
-                        elif float(rng) > 90.0:
-                            rng = max(90.0, float(rng) - 1.5)
-
-                    tick = TelemetryTick(
-                        vehicle_id=vid,
-                        timestamp=utcnow(),
-                        location=GeoLocation(
-                            latitude=round(pt.latitude, 6),
-                            longitude=round(pt.longitude, 6),
-                            speed_kmh=0.0 if arrived else 60.0,
-                            heading_deg=round(heading, 1),
-                        ),
-                        ignition_on=not arrived,
-                        fuel_level_liters=fuel,
-                        battery_soc_pct=soc,
-                        estimated_range_km=rng,
-                        cargo_temp_c=temp,
-                    )
-                    await app.state.ingestion.telemetry(tick)
-                except Exception:
-                    log.debug("route_simulation_tick_failed", exc_info=True)
+                await _step_vehicle(vid)
 
     if os.getenv("HAULOWL_LIVE_ROUTE_SIMULATION") == "1":
         previous_ui_lifespan = app.router.lifespan_context

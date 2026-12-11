@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { AlertTriangle, Calendar, CheckCircle2, KeyRound, MapPin, Plus, Route as RouteIcon, X } from 'lucide-react';
+import { AlertTriangle, Calendar, CheckCircle2, KeyRound, MapPin, Plus, Route as RouteIcon, X, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import { useAuthStore } from '@/store/authStore';
@@ -100,6 +100,8 @@ export function TripsDispatchPage() {
   const [editDriverNotes, setEditDriverNotes] = useState('');
   const [savingRoute, setSavingRoute] = useState(false);
   const [tripCodeModal, setTripCodeModal] = useState<{ vehicleId: string; code: string } | null>(null);
+  const [cancelTripVehicle, setCancelTripVehicle] = useState<string | null>(null);
+  const [cancellingTrip, setCancellingTrip] = useState(false);
   const [deliveryManuallyEdited, setDeliveryManuallyEdited] = useState(false);
 
   const vehiclesQuery = useQuery({
@@ -354,6 +356,23 @@ export function TripsDispatchPage() {
     }
   };
 
+  const handleCancelVehicleTrip = async () => {
+    if (!cancelTripVehicle) return;
+    setCancellingTrip(true);
+    try {
+      await api.cancelTrip(cancelTripVehicle, 'Cancelled by dispatcher');
+      toast.success(`Trip cancelled for ${cancelTripVehicle}`);
+      setCancelTripVehicle(null);
+      queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+      queryClient.invalidateQueries({ queryKey: ['dispatcher-overview'] });
+      queryClient.invalidateQueries({ queryKey: ['driver-accounts'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to cancel trip');
+    } finally {
+      setCancellingTrip(false);
+    }
+  };
+
   const renderTripCodeButton = (vehicle: VehicleOverview) => {
     const trip = vehicle.active_trip;
     if (!isDispatcher || !trip || trip.assigned_to_account) return null;
@@ -566,6 +585,16 @@ export function TripsDispatchPage() {
                     </span>
                   )}
                   {renderTripCodeButton(v)}
+                  {isDispatcher && v.active_trip && (
+                    <button
+                      type="button"
+                      onClick={() => setCancelTripVehicle(v.profile.vehicle_id)}
+                      className="inline-flex items-center gap-1 rounded border border-[#EF4444]/40 bg-[#EF4444]/10 px-2 py-1 text-[10px] text-[#EF4444] hover:bg-[#EF4444]/20"
+                    >
+                      <XCircle className="h-3 w-3" />
+                      Cancel Trip
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openRouteEditor(v)}
@@ -633,6 +662,15 @@ export function TripsDispatchPage() {
                   </td>
                   <td className="space-x-2 px-4 py-3 text-right">
                     {renderTripCodeButton(v)}
+                    {isDispatcher && v.active_trip && (
+                      <button
+                        type="button"
+                        onClick={() => setCancelTripVehicle(v.profile.vehicle_id)}
+                        className="rounded border border-[#EF4444]/40 bg-[#EF4444]/10 px-2.5 py-1 text-[11px] text-[#EF4444] hover:bg-[#EF4444]/20"
+                      >
+                        Cancel Trip
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => openRouteEditor(v)}
@@ -1124,6 +1162,43 @@ export function TripsDispatchPage() {
                 className="rounded-lg border border-[#202C39] bg-[#16212D] px-3.5 py-1.5 text-xs text-[#94A3B8]"
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cancelTripVehicle && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-sm rounded-[10px] border border-[#202C39] bg-[#111923] p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <XCircle className="h-4 w-4 text-[#EF4444]" />
+                <h3 className="font-display text-sm font-bold text-[#F1F5F9]">Cancel Active Trip</h3>
+              </div>
+              <button type="button" onClick={() => setCancelTripVehicle(null)} className="text-[#64748B] hover:text-[#F1F5F9]">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#94A3B8]">
+              Cancel the active trip for <span className="font-mono-tech text-[#F1F5F9]">{cancelTripVehicle}</span>? This will stop route simulation and notify the driver.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={cancellingTrip}
+                onClick={() => setCancelTripVehicle(null)}
+                className="rounded-lg border border-[#202C39] bg-[#16212D] px-3 py-1.5 text-xs text-[#94A3B8]"
+              >
+                Keep Trip
+              </button>
+              <button
+                type="button"
+                disabled={cancellingTrip}
+                onClick={handleCancelVehicleTrip}
+                className="rounded-lg bg-[#EF4444] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#EF4444]/90 disabled:opacity-50"
+              >
+                {cancellingTrip ? 'Cancelling…' : 'Confirm Cancel'}
               </button>
             </div>
           </div>

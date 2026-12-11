@@ -98,7 +98,7 @@ export type DriverAccount = {
     driver_notes: string | null;
     decline_reason?: string | null;
     created_at?: string | null;
-    status: 'PENDING' | 'ACCEPTED' | 'DECLINED';
+    status: 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'CANCELLED';
   } | null;
   trip_history?: DriverTrip[];
   notifications?: DriverNotification[];
@@ -178,6 +178,17 @@ export const driverApi = {
       {
         method: 'POST',
         body: JSON.stringify(notes ? { notes } : {}),
+      },
+      token
+    ),
+
+  cancelTrip: (baseUrl: string, vehicleId: string, token: string, reason?: string) =>
+    request<{ cancelled: boolean; trip: DriverTrip | null }>(
+      baseUrl,
+      `/api/driver/${encodeURIComponent(vehicleId)}/trip/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify(reason?.trim() ? { reason: reason.trim() } : {}),
       },
       token
     ),

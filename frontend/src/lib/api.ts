@@ -293,6 +293,12 @@ export const api = {
       { method: 'POST' }
     ),
 
+  cancelTrip: (vehicleId: string, reason?: string) =>
+    request<{ cancelled: boolean; trip: DriverTrip | null }>(
+      `/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/trip/cancel`,
+      { method: 'POST', body: JSON.stringify(reason?.trim() ? { reason: reason.trim() } : {}) }
+    ),
+
   redeemTripCode: (vehicleId: string, tripCode: string) =>
     request<{ vehicle_id: string; token: string }>(
       '/api/driver/trip-code/redeem',

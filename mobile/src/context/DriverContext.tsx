@@ -74,6 +74,8 @@ function describeLiveEvent(ev: LiveEvent): { tone: BannerNotice['tone']; message
       return { tone: 'success', message: 'Trip marked In Progress.' };
     case 'TripCompleted':
       return { tone: 'success', message: 'Trip completed and synced with dispatcher.' };
+    case 'TripCancelled':
+      return { tone: 'warning', message: 'Trip was cancelled.' };
     case 'IncidentOpened':
       return { tone: 'warning', message: 'Your dispatcher has been notified of the incident.' };
     case 'RiskUpdated':
