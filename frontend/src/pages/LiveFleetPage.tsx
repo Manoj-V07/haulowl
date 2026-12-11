@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
@@ -17,9 +17,11 @@ import {
   Thermometer,
   X,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import {
   cn,
+  domainLabel,
   formatRelativeTime,
   haversineKm,
   routeTotalKm,
@@ -32,7 +34,69 @@ import {
   SimulatedBadge,
 } from '@/components/shared/StatusBadges';
 import { EmptyState, ErrorState, LoadingSkeleton } from '@/components/shared/States';
-import type { BodyType, Powertrain } from '@/types/haulowl';
+import type { BodyType, IncidentDomain, Powertrain } from '@/types/haulowl';
+
+const ISSUE_DOMAINS: IncidentDomain[] = [
+  'ROUTE_SAFETY_DELAY', 'MECHANICAL_BREAKDOWN', 'ENERGY_RANGE_RISK', 'CARGO_THERMAL_FAULT', 'SECURITY_TAMPER',
+];
+
+function ReportTripIssue({ vehicleId }: { vehicleId: string }) {
+  const queryClient = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const description = String(data.get('description') ?? '').trim();
+    if (!description || submitting) return;
+    setSubmitting(true);
+    try {
+      await api.reportTripIssue(vehicleId, description, data.get('domain') as IncidentDomain);
+      void queryClient.invalidateQueries({ queryKey: ['vehicles'] });
+      void queryClient.invalidateQueries({ queryKey: ['incidents'] });
+      setOpen(false);
+      toast.success('Issue reported.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to report issue');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)} className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-[#FBBF24] hover:underline">
+        <AlertTriangle className="h-3.5 w-3.5" />
+        Report Issue
+      </button>
+    );
+  }
+
+  const fieldClass = 'mt-1 block w-full rounded border border-[#202C39] bg-[#0B111B] px-2 py-1.5 text-[#F1F5F9]';
+  return (
+    <form onSubmit={submit} className="mt-2 space-y-2 rounded-lg border border-[#202C39] p-2.5 text-xs text-[#94A3B8]">
+      <label className="block">
+        Issue type
+        <select name="domain" className={fieldClass}>
+          {ISSUE_DOMAINS.map((domain) => <option key={domain} value={domain}>{domainLabel(domain)}</option>)}
+        </select>
+      </label>
+      <label className="block">
+        Describe the issue
+        <textarea name="description" required maxLength={4000} rows={2} className={fieldClass} />
+      </label>
+      <div className="flex gap-2">
+        <button type="submit" disabled={submitting} className="rounded bg-[#FBBF24] px-2.5 py-1 font-semibold text-[#080D14] disabled:opacity-50">
+          {submitting ? 'Reporting…' : 'Report Issue'}
+        </button>
+        <button type="button" onClick={() => setOpen(false)} disabled={submitting} className="rounded px-2.5 py-1 hover:text-[#F1F5F9]">
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
 
 export function LiveFleetPage() {
   const [searchParams] = useSearchParams();
@@ -345,6 +409,12 @@ export function LiveFleetPage() {
                   <SeverityBadge tier={selectedVehicle.open_incidents[0].risk.urgency_tier} />
                 </div>
               )}
+              {selectedVehicle.route_simulation_status === 'PAUSED' && (
+                <p className="mt-2 text-xs font-medium text-[#FBBF24]">Trip simulation paused until all issues are resolved.</p>
+              )}
+              {selectedVehicle.route_simulation_status === 'ARRIVED' && (
+                <p className="mt-2 text-xs font-medium text-[#C6F64E]">Truck reached its destination.</p>
+              )}
 
               {/* Telemetry Snapshot */}
               <div className="mt-3 grid grid-cols-2 gap-2 rounded-lg border border-[#202C39] bg-[#0B111B] p-2.5 font-mono-tech text-[11px]">
@@ -449,6 +519,9 @@ export function LiveFleetPage() {
                     </Link>
                   ))}
                 </div>
+              )}
+              {selectedVehicle.active_trip?.status === 'IN_PROGRESS' && (
+                <ReportTripIssue key={selectedVehicle.active_trip.trip_id} vehicleId={selectedVehicle.profile.vehicle_id} />
               )}
 
               <div className="mt-3 grid grid-cols-2 gap-2">

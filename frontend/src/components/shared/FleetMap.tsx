@@ -199,6 +199,7 @@ export function FleetMap({
   useEffect(() => {
     let cancelled = false;
     vehicles.forEach((v) => {
+      if (v.route_simulation_status) return;
       const vid = v.profile.vehicle_id;
       const poly = v.navigation?.approved_path?.polyline || v.route?.polyline;
       if (!poly || poly.length < 2 || poly.length >= 10) return;
@@ -371,10 +372,9 @@ export function FleetMap({
         if (onlySelectedRoute && v.profile.vehicle_id !== selectedVehicleId) {
           return;
         }
-        const poly =
-          snappedRoutes[v.profile.vehicle_id] ||
-          v.navigation?.approved_path?.polyline ||
-          v.route?.polyline;
+        const poly = v.route_simulation_status
+          ? v.route_simulation_path ?? v.route?.polyline
+          : snappedRoutes[v.profile.vehicle_id] ?? v.navigation?.approved_path?.polyline ?? v.route?.polyline;
         if (poly && poly.length >= 2) {
           routeFeatures.push({
             type: 'Feature',

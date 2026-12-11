@@ -56,6 +56,7 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
 
   const route = overview?.route ?? null;
   const activeTrip = overview?.active_trip ?? null;
+  const simulationStatus = overview?.route_simulation_status;
   const recentTrips = useMemo(() => {
     const merged = [...(overview?.recent_trips ?? []), ...(accountData?.trip_history ?? [])];
     const seen = new Set<string>();
@@ -70,7 +71,9 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
   const profile = overview?.profile ?? null;
   const pendingOffer = accountData?.offer?.status === 'PENDING' ? accountData.offer : null;
 
-  const activePolyline = navigation?.approved_path?.polyline || route?.polyline || CORRIDOR_PREVIEW;
+  const activePolyline = simulationStatus
+    ? overview?.route_simulation_path ?? route?.polyline ?? CORRIDOR_PREVIEW
+    : navigation?.approved_path?.polyline ?? route?.polyline ?? CORRIDOR_PREVIEW;
   const totalKm = useMemo(() => routeTotalKm(route?.polyline), [route?.polyline]);
   const progressKm = navigation?.route_progress_km ?? 0;
   const remainingKm = Math.max(0, totalKm - progressKm);
@@ -127,15 +130,15 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
   };
 
   const handleSendGpsPing = async (silent = false) => {
-    if (!session) return;
+    if (!session || simulationStatus) return;
     if (!silent) setBusyAction('gps');
     try {
       const loc = await getBestLocation();
-      await driverApi.sendTelemetry(session.baseUrl, session.vehicleId, session.token, {
+      const result = await driverApi.sendTelemetry(session.baseUrl, session.vehicleId, session.token, {
         location: loc,
         ignition_on: true,
       });
-      if (!silent) {
+      if (!silent && result.disposition !== 'simulation_active') {
         notify(
           'success',
           `GPS synced (${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)})`
@@ -152,13 +155,13 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
   };
 
   useEffect(() => {
-    if (!autoGps || !session) return;
+    if (!autoGps || !session || simulationStatus) return;
     const timer = setInterval(() => {
       handleSendGpsPing(true);
     }, 10000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoGps, session]);
+  }, [autoGps, session, simulationStatus]);
 
   const handleStartTrip = async () => {
     if (!session) return;
@@ -458,20 +461,22 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
                 ) : (
                   <>
                     <View style={styles.inProgressActions}>
-                      <Pressable
-                        style={styles.secondaryBtn}
-                        onPress={() => handleSendGpsPing(false)}
-                        disabled={busyAction === 'gps'}
-                      >
-                        {busyAction === 'gps' ? (
-                          <ActivityIndicator size="small" color={COLORS.cyan} />
-                        ) : (
-                          <>
-                            <Ionicons name="locate" size={16} color={COLORS.cyan} />
-                            <Text style={styles.secondaryBtnText}>Send GPS Ping</Text>
-                          </>
-                        )}
-                      </Pressable>
+                      {!simulationStatus && (
+                        <Pressable
+                          style={styles.secondaryBtn}
+                          onPress={() => handleSendGpsPing(false)}
+                          disabled={busyAction === 'gps'}
+                        >
+                          {busyAction === 'gps' ? (
+                            <ActivityIndicator size="small" color={COLORS.cyan} />
+                          ) : (
+                            <>
+                              <Ionicons name="locate" size={16} color={COLORS.cyan} />
+                              <Text style={styles.secondaryBtnText}>Send GPS Ping</Text>
+                            </>
+                          )}
+                        </Pressable>
+                      )}
 
                       <Pressable
                         style={styles.secondaryBtn}
@@ -499,7 +504,17 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
                   </>
                 )}
 
-                {tripStatus === 'IN_PROGRESS' ? (
+                {simulationStatus === 'PAUSED' && (
+                  <Text style={[styles.autoGpsSub, { color: COLORS.amber }]}>
+                    Trip simulation paused until all issues are resolved.
+                  </Text>
+                )}
+                {simulationStatus === 'ARRIVED' && (
+                  <Text style={[styles.autoGpsSub, { color: COLORS.lime }]}>
+                    Truck reached its destination.
+                  </Text>
+                )}
+                {tripStatus === 'IN_PROGRESS' && !simulationStatus ? (
                   <View style={styles.autoGpsRow}>
                     <View>
                       <Text style={styles.autoGpsTitle}>Auto-Stream Live GPS</Text>

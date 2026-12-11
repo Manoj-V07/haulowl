@@ -5,6 +5,7 @@ import type {
   DispatcherOverview,
   DriverTrip,
   GeoLocation,
+  IncidentDomain,
   IncidentDetailResponse,
   IncidentListItem,
   NavigationView,
@@ -129,6 +130,11 @@ export const api = {
   },
   getIncidentDetail: (incidentId: string) =>
     request<IncidentDetailResponse>(`/api/dispatcher/incidents/${encodeURIComponent(incidentId)}`),
+  reportTripIssue: (vehicleId: string, text: string, reported_domain: IncidentDomain) =>
+    request<{ report_id: string }>(`/api/dispatcher/vehicles/${encodeURIComponent(vehicleId)}/report`, {
+      method: 'POST',
+      body: JSON.stringify({ text, reported_domain }),
+    }),
   getIncidentPlans: (incidentId: string) =>
     request<{
       incident_status: string;

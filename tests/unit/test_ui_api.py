@@ -664,13 +664,15 @@ def test_simulation_generates_feasible_bev_recovery_options():
         assert detail["planning"]["recommendation"] is not None
 
 
-def test_driver_report_stops_truck_and_resolve_resumes_trip(monkeypatch):
+def test_driver_and_dispatcher_reports_pause_trip_until_every_issue_is_resolved(monkeypatch):
     from datetime import datetime, timedelta, timezone
+    from time import monotonic, sleep
 
     async def snap(points):
         return points, "test"
 
     monkeypatch.setattr("haulowl.ui_api.snap_waypoints_to_road", snap)
+    monkeypatch.setenv("HAULOWL_LIVE_ROUTE_SIMULATION", "1")
     dispatcher = {"Authorization": "Bearer disp-secret"}
     ingest = {"Authorization": "Bearer ingest-secret"}
 
@@ -702,36 +704,91 @@ def test_driver_report_stops_truck_and_resolve_resumes_trip(monkeypatch):
         assigned = client.put("/api/dispatcher/vehicles/TN-33-BB-5678/route", headers=dispatcher, json={
             "route_id": "CHN-VLR-5678",
             "origin": {"latitude": 13.0827, "longitude": 80.2707},
-            "destination": {"latitude": 12.9165, "longitude": 79.1325},
+            "destination": {"latitude": 13.0827, "longitude": 80.2557},
         })
         assert assigned.status_code == 200
         trip_id = assigned.json()["offer"]["trip_id"]
         assert client.post(f"/api/driver-account/offers/{trip_id}/decision", headers=driver_headers, json={"accepted": True}).status_code == 200
-        assert client.post("/api/driver/TN-33-BB-5678/trip/start", headers=driver_headers).status_code == 200
+        driver_url = "/api/driver/TN-33-BB-5678"
+        dispatcher_report_url = "/api/dispatcher/vehicles/TN-33-BB-5678/report"
 
-        # Driver reports a problem -> truck stops (speed 0)
-        rep = client.post("/api/driver/TN-33-BB-5678/report", headers=driver_headers, json={
+        def overview():
+            return client.get(f"{driver_url}/overview", headers=driver_headers).json()
+
+        pretrip_issue = {"text": "Load needs inspection", "reported_domain": "SECURITY_TAMPER"}
+        assert client.post(dispatcher_report_url, headers=driver_headers, json=pretrip_issue).status_code == 401
+        assert client.post(dispatcher_report_url, headers=dispatcher, json=pretrip_issue).status_code == 200
+        pretrip_incident = overview()["open_incidents"][0]["incident_id"]
+        before_start = client.post(f"/api/dispatcher/incidents/{pretrip_incident}/resolve", headers=dispatcher)
+        assert before_start.status_code == 200, before_start.text
+        assert before_start.json()["resumed"] is False
+        assert overview()["route_simulation_status"] is None
+        assert overview()["telemetry"]["last_tick"] is None
+
+        assert client.post(f"{driver_url}/trip/start", headers=driver_headers).status_code == 200
+        moving_gps = overview()["telemetry"]["gps"]
+        assert moving_gps["speed_kmh"] == 60.0
+
+        rep = client.post(f"{driver_url}/report", headers=driver_headers, json={
             "text": "Road blocked due to accident ahead",
             "language": "en",
             "reported_domain": "ROUTE_SAFETY_DELAY",
-            "immobilized": True,
+            "immobilized": False,
             "location": {"latitude": 12.9165, "longitude": 79.1325, "speed_kmh": 50},
         })
         assert rep.status_code == 200, rep.text
+        stopped = overview()
+        assert stopped["route_simulation_status"] == "PAUSED"
+        stopped_gps = stopped["telemetry"]["gps"]
+        assert stopped_gps["speed_kmh"] == 0.0
+        assert stopped_gps["latitude"] == moving_gps["latitude"]
+        assert stopped_gps["longitude"] == moving_gps["longitude"]
+        driver_incident_id = stopped["open_incidents"][0]["incident_id"]
 
-        incs = client.get("/api/driver/TN-33-BB-5678/incidents", headers=driver_headers).json()
-        assert len(incs) >= 1
-        inc_id = incs[0]["incident"]["incident_id"]
-        assert incs[0]["incident"]["status"] != "CLOSED"
+        second_report = client.post(dispatcher_report_url, headers=dispatcher, json={
+            "text": "Seal inspection requested",
+            "reported_domain": "SECURITY_TAMPER",
+        })
+        assert second_report.status_code == 200, second_report.text
+        dispatcher_incident_id = next(
+            inc["incident_id"] for inc in overview()["open_incidents"] if inc["incident_id"] != driver_incident_id
+        )
+        first_resolution = client.post(f"{driver_url}/incidents/{driver_incident_id}/resolve", headers=driver_headers)
+        assert first_resolution.status_code == 200, first_resolution.text
+        assert first_resolution.json()["incident"]["status"] == "CLOSED"
+        assert first_resolution.json()["resumed"] is False
 
-        ov = client.get("/api/driver/TN-33-BB-5678/overview", headers=driver_headers).json()
-        assert ov["telemetry"]["gps"]["speed_kmh"] == 0.0
+        ping = client.post(f"{driver_url}/telemetry", headers=driver_headers, json={
+            "location": {"latitude": 12.9165, "longitude": 79.1325, "speed_kmh": 50},
+        })
+        assert ping.json()["disposition"] == "simulation_active"
+        assert client.post(f"{driver_url}/trip/start", headers=driver_headers).status_code == 200
+        sleep(3.1)
+        assert overview()["telemetry"]["gps"] == stopped_gps
 
-        # Driver marks issue resolved -> incident closed & resumed=True
-        resolved = client.post(f"/api/driver/TN-33-BB-5678/incidents/{inc_id}/resolve", headers=driver_headers, json={"notes": "Road cleared"})
+        resolved = client.post(f"/api/dispatcher/incidents/{dispatcher_incident_id}/resolve", headers=dispatcher)
         assert resolved.status_code == 200, resolved.text
         assert resolved.json()["incident"]["status"] == "CLOSED"
         assert resolved.json()["resumed"] is True
+        resumed = overview()
+        assert resumed["route_simulation_status"] == "MOVING"
+        assert resumed["telemetry"]["gps"]["longitude"] < stopped_gps["longitude"]
+        assert resumed["telemetry"]["gps"]["speed_kmh"] == 60.0
+
+        assert client.post(dispatcher_report_url, headers=dispatcher, json=pretrip_issue).status_code == 200
+        assert overview()["route_simulation_status"] == "PAUSED"
+        last_incident = overview()["open_incidents"][0]["incident_id"]
+        assert client.post(f"{driver_url}/incidents/{last_incident}/resolve", headers=driver_headers).json()["resumed"] is True
+
+        arrival_deadline = monotonic() + 10
+        arrived = overview()
+        while arrived["route_simulation_status"] != "ARRIVED" and monotonic() < arrival_deadline:
+            sleep(0.2)
+            arrived = overview()
+        assert arrived["route_simulation_status"] == "ARRIVED"
+        assert arrived["telemetry"]["gps"]["latitude"] == 13.0827
+        assert arrived["telemetry"]["gps"]["longitude"] == 80.2557
+        assert arrived["telemetry"]["gps"]["speed_kmh"] == 0.0
 
 
 def test_dispatcher_can_choose_and_approve_alternative_plan_with_local_gateway(monkeypatch):
@@ -796,7 +853,7 @@ def test_start_trip_moves_along_path_and_driver_or_dispatcher_can_cancel(monkeyp
     from datetime import datetime, timedelta, timezone
 
     async def snap(points):
-        return points, "test"
+        return [points[0], points[0].model_copy(update={"longitude": 80.17}), points[-1]], "test"
 
     monkeypatch.setattr("haulowl.ui_api.snap_waypoints_to_road", snap)
     monkeypatch.setenv("HAULOWL_LIVE_ROUTE_SIMULATION", "1")
@@ -840,6 +897,7 @@ def test_start_trip_moves_along_path_and_driver_or_dispatcher_can_cancel(monkeyp
         # Before Start Trip: still ASSIGNED and no movement tick emitted yet
         ov_before = client.get("/api/driver/TN-22-CD-1111/overview", headers=driver_headers).json()
         assert ov_before["active_trip"]["status"] == "ASSIGNED"
+        assert ov_before["route_simulation_status"] is None
 
         # Start Trip -> immediately moves truck along route
         assert client.post("/api/driver/TN-22-CD-1111/trip/start", headers=driver_headers).status_code == 200
@@ -847,6 +905,7 @@ def test_start_trip_moves_along_path_and_driver_or_dispatcher_can_cancel(monkeyp
         assert ov_started["active_trip"]["status"] == "IN_PROGRESS"
         assert ov_started["telemetry"]["gps"]["speed_kmh"] == 60.0
         assert ov_started["telemetry"]["gps"]["longitude"] < 80.2707
+        assert ov_started["telemetry"]["gps"]["latitude"] == 13.0827
 
         # Driver cancels trip
         drv_cancel = client.post("/api/driver/TN-22-CD-1111/trip/cancel", headers=driver_headers, json={"reason": "Vehicle issue"})

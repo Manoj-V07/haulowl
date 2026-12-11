@@ -106,13 +106,26 @@ export function IncidentDetailPage() {
           </div>
         </div>
 
-        <Link
-          to={`/recovery?incident=${encodeURIComponent(incident.incident_id)}`}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[#3975FF] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3975FF]/90"
-        >
-          <Wrench className="h-3.5 w-3.5" />
-          Open in Recovery Centre
-        </Link>
+        <div className="flex flex-wrap gap-2">
+          {incident.status !== 'CLOSED' && (
+            <button
+              type="button"
+              disabled={resolving}
+              onClick={handleResolve}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#C6F64E] px-3.5 py-2 text-xs font-semibold text-[#080D14] hover:bg-[#C6F64E]/90 disabled:opacity-50"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {resolving ? 'Resolving…' : 'Mark Resolved'}
+            </button>
+          )}
+          <Link
+            to={`/recovery?incident=${encodeURIComponent(incident.incident_id)}`}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#3975FF] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3975FF]/90"
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            Open in Recovery Centre
+          </Link>
+        </div>
       </div>
 
       {/* Incident Lifecycle Stepper */}
@@ -310,17 +323,6 @@ export function IncidentDetailPage() {
                       {isInfo ? <Info className="h-4 w-4" /> : <FileWarning className="h-4 w-4" />}
                       {isInfo ? 'MANUAL_DISPATCH_GUIDANCE' : 'NO_FEASIBLE_PLAN'}
                     </div>
-                    {incident.status !== 'CLOSED' && (
-                      <button
-                        type="button"
-                        disabled={resolving}
-                        onClick={handleResolve}
-                        className="inline-flex items-center gap-1 rounded bg-[#C6F64E] px-2.5 py-1 text-[11px] font-semibold text-[#080D14] hover:bg-[#C6F64E]/90 disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="h-3 w-3" />
-                        {resolving ? 'Resolving…' : 'Mark Resolved'}
-                      </button>
-                    )}
                   </div>
                   <p className="mt-1 text-[#F1F5F9]">
                     {isInfo

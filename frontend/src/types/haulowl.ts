@@ -481,6 +481,8 @@ export interface VehicleOverview {
   temperature_history: TemperaturePoint[];
   route: TripRoute | null;
   active_trip?: DriverTrip | null;
+  route_simulation_status?: 'MOVING' | 'PAUSED' | 'ARRIVED' | null;
+  route_simulation_path?: GeoLocation[] | null;
   recent_trips?: DriverTrip[];
   stop_card: StopCard | null;
   navigation: NavigationView | null;
