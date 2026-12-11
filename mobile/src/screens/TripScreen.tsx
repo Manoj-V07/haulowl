@@ -401,20 +401,29 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
               {/* Trip Action Controls */}
               <View style={styles.actionsWrap}>
                 {tripStatus === 'ASSIGNED' ? (
-                  <Pressable
-                    style={styles.primaryBtn}
-                    onPress={handleStartTrip}
-                    disabled={busyAction === 'start'}
-                  >
-                    {busyAction === 'start' ? (
-                      <ActivityIndicator color={COLORS.bg} />
-                    ) : (
-                      <>
-                        <Ionicons name="play" size={18} color={COLORS.bg} />
-                        <Text style={styles.primaryBtnText}>Start Trip</Text>
-                      </>
-                    )}
-                  </Pressable>
+                  <View style={styles.inProgressActions}>
+                    <Pressable
+                      style={[styles.primaryBtn, { flex: 2 }]}
+                      onPress={handleStartTrip}
+                      disabled={busyAction === 'start'}
+                    >
+                      {busyAction === 'start' ? (
+                        <ActivityIndicator color={COLORS.bg} />
+                      ) : (
+                        <>
+                          <Ionicons name="play" size={18} color={COLORS.bg} />
+                          <Text style={styles.primaryBtnText}>Start Trip</Text>
+                        </>
+                      )}
+                    </Pressable>
+                    <Pressable
+                      style={styles.secondaryBtn}
+                      onPress={handleOpenMaps}
+                    >
+                      <Ionicons name="map-outline" size={16} color={COLORS.cyan} />
+                      <Text style={styles.secondaryBtnText}>Maps</Text>
+                    </Pressable>
+                  </View>
                 ) : (
                   <View style={styles.inProgressActions}>
                     <Pressable
@@ -499,7 +508,7 @@ export function TripScreen({ onOpenAlertsTab }: { onOpenAlertsTab?: () => void }
                   }}
                 >
                   <Ionicons name="checkmark-circle" size={16} color={COLORS.bg} />
-                  <Text style={styles.completeBtnText}>Accept &amp; Start</Text>
+                  <Text style={styles.completeBtnText}>Accept Trip</Text>
                 </Pressable>
               </View>
             </View>

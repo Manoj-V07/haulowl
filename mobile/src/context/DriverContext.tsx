@@ -282,14 +282,7 @@ export function DriverProvider({ children }: { children: React.ReactNode }) {
           language: accountSession.language,
           persist: false,
         });
-        await driverApi.startTrip(accountSession.baseUrl, vid, accountSession.token).catch(() => {});
-        const [ov, incs] = await Promise.all([
-          driverApi.getDriverOverview(accountSession.baseUrl, vid, accountSession.token),
-          driverApi.getDriverIncidents(accountSession.baseUrl, vid, accountSession.token),
-        ]);
-        setOverview(ov);
-        setIncidents(incs);
-        notify('success', `Trip accepted and started for ${vid}.`);
+        notify('success', `Trip accepted for ${vid}. Tap Start Trip to begin.`);
       } else if (!accepted) {
         notify('info', reason?.trim() ? `Trip declined: ${reason.trim()}` : 'Trip offer declined.');
       }

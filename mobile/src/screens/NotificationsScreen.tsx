@@ -122,7 +122,7 @@ export function NotificationsScreen({
                   ) : (
                     <>
                       <Ionicons name="checkmark-circle" size={16} color={COLORS.bg} />
-                      <Text style={styles.acceptText}>Accept &amp; Start Trip</Text>
+                      <Text style={styles.acceptText}>Accept Trip</Text>
                     </>
                   )}
                 </Pressable>

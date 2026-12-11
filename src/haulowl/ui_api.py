@@ -1901,7 +1901,7 @@ def register_ui_routes(app) -> None:
         if not vid:
             return
         trip = await _get_active_trip(vid)
-        if trip is None or trip.get("status") in ("ASSIGNED", "IN_PROGRESS"):
+        if trip is None or trip.get("status") == "IN_PROGRESS":
             sim_vehicles[vid] = {"distance_m": 0.0, "route_id": getattr(event.route, "route_id", None), "arrived": False}
 
     app.state.bus.subscribe("DriverRouteAssigned", _on_route_assigned_for_sim)
@@ -1915,7 +1915,7 @@ def register_ui_routes(app) -> None:
                 session = app.state.driver_stops.sessions.get(vid)
                 nav_state = await app.state.navigation.store.get(vid)
                 route = session.route if session else (nav_state.route if nav_state else None)
-                if route and len(route.polyline) >= 2 and (trip is None or trip.get("status") in ("ASSIGNED", "IN_PROGRESS")):
+                if route and len(route.polyline) >= 2 and (trip is None or trip.get("status") == "IN_PROGRESS"):
                     start_m = (nav_state.route_progress_km * 1000.0) if nav_state and nav_state.route_progress_km else 0.0
                     sim_vehicles.setdefault(vid, {"distance_m": start_m, "route_id": route.route_id, "arrived": False})
 
@@ -1931,6 +1931,8 @@ def register_ui_routes(app) -> None:
                     trip = await _get_active_trip(vid)
                     if trip and trip.get("status") in ("COMPLETED", "CANCELLED"):
                         sim_vehicles.pop(vid, None)
+                        continue
+                    if trip and trip.get("status") == "ASSIGNED":
                         continue
                     open_incidents = await asyncio.to_thread(app.state.incidents.list_incidents, vid, False)
                     if open_incidents:
