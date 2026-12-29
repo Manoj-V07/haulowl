@@ -9,7 +9,7 @@ COPY src src
 COPY tests tests
 COPY infra/timescale infra/timescale
 RUN uv sync --locked --extra phase1 --extra phase2 --extra phase5 --extra postgres \
-    --extra mqtt --extra speech --extra dev \
+    --extra mongodb --extra mqtt --extra speech --extra dev \
     && mkdir /state && chown haulowl:haulowl /state
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 USER haulowl

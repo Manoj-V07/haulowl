@@ -7,10 +7,14 @@ services:
     plan: free
     healthCheckPath: /health
     envVars:
-      - key: HAULOWL_STORAGE_BACKEND
-        value: sqlite
       - key: HAULOWL_SQLITE_PATH
         value: /state/haulowl.db
+      - key: HAULOWL_MONGODB_URI
+        sync: false
+      - key: HAULOWL_MONGODB_DATABASE
+        value: haulowl
+      - key: HAULOWL_SYNC_ENABLED
+        value: "1"
       - key: HAULOWL_AUDIT_PATH
         value: /state/haulowl-audit.db
       - key: HAULOWL_RESCUE_LOCK_PATH
