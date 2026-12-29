@@ -14,6 +14,7 @@ import type {
   RescueExecution,
   RiskAssessment,
   SafetyHazard,
+  StorageSyncStatus,
   StopCard,
   StaffRole,
   TripRoute,
@@ -329,6 +330,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  // Storage & Offline Sync Status
+  getStorageStatus: (checkAtlas = true) =>
+    request<StorageSyncStatus>(`/api/dispatcher/storage-status?check_atlas=${checkAtlas}`),
+
+  triggerSync: () =>
+    request<{
+      sync_result: { synced: number; failed: number; skipped_duplicates: number; conflicts: number };
+      status: StorageSyncStatus;
+    }>('/api/dispatcher/sync', { method: 'POST' }),
 };
 
 export function openWebSocket(path: string, token: string): WebSocket {

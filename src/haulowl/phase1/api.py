@@ -15,8 +15,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from haulowl.infra.event_bus import InMemoryEventBus
+from haulowl.infra.hybrid_store import HybridBackendCoordinator, HybridIncidentStore, HybridTemperatureStore
 from haulowl.infra.incident_store import ProfileOwnershipConflict, SQLiteIncidentStore
+from haulowl.infra.mongodb_client import MongoClientManager, sanitize_mongo_error
 from haulowl.infra.postgres_incident_store import PostgresIncidentStore
+from haulowl.infra.sync_queue import SQLiteSyncOutbox
 from haulowl.schemas.events import DriverReport, GeoLocation, TelemetryTick
 from haulowl.schemas.incident import IncidentDomain
 from haulowl.schemas.profile import VehicleShipmentProfile
@@ -52,17 +55,64 @@ async def read_audio_body(request, max_audio_bytes):
 def create_app(
     *, incidents=None, temperatures=None, chargers=None, recognizer=None, clock=utcnow,
     bus=None, default_policy=None, profile_policies=None, fleet_ingest_token=None,
+    mongo_manager=None,
 ):
     own_incidents = incidents is None
+    own_mongo = mongo_manager is None
+    coordinator = None
+    backend_name = os.getenv("HAULOWL_STORAGE_BACKEND")
     if incidents is None:
         dsn = os.getenv("HAULOWL_POSTGRES_DSN")
-        backend = os.getenv("HAULOWL_STORAGE_BACKEND", "postgres" if dsn else "sqlite")
+        mongo_uri = os.getenv("HAULOWL_MONGODB_URI")
+        if backend_name is None:
+            if dsn:
+                backend = "postgres"
+            elif mongo_uri:
+                backend = "mongodb"
+            else:
+                backend = "sqlite"
+        else:
+            backend = backend_name.strip().lower()
         if backend == "sqlite":
             incidents = SQLiteIncidentStore(os.getenv("HAULOWL_SQLITE_PATH", "haulowl.db"))
         elif backend == "postgres" and dsn:
             incidents = PostgresIncidentStore(dsn)
+        elif backend in ("mongodb", "hybrid"):
+            manager = mongo_manager or MongoClientManager.from_env()
+            local_path = os.getenv("HAULOWL_LOCAL_SQLITE_PATH") or os.getenv("HAULOWL_SQLITE_PATH", "haulowl.db")
+            outbox_path = os.getenv("HAULOWL_SYNC_OUTBOX_PATH") or (
+                ":memory:" if local_path == ":memory:" else f"{local_path}.sync.db"
+            )
+            batch_size = int(os.getenv("HAULOWL_SYNC_BATCH_SIZE", "100"))
+            sync_on_write = os.getenv("HAULOWL_SYNC_ON_WRITE", "1") == "1"
+            health = manager.ping()
+            if not health["connected"]:
+                log.warning(
+                    "mongodb_startup_offline database=%s error=%s",
+                    manager.config.database,
+                    health.get("error"),
+                )
+            local_store = SQLiteIncidentStore(local_path)
+            outbox = SQLiteSyncOutbox(outbox_path, clock=clock)
+            coordinator = HybridBackendCoordinator(
+                manager=manager,
+                outbox=outbox,
+                clock=clock,
+                batch_size=batch_size,
+                ensure_indexes=bool(health["connected"]),
+            )
+            incidents = HybridIncidentStore(local_store, coordinator, sync_on_write=sync_on_write)
+            if temperatures is None:
+                temperatures = HybridTemperatureStore(coordinator, sync_on_write=sync_on_write)
         else:
-            raise ValueError("Choose sqlite or supply HAULOWL_POSTGRES_DSN for the postgres backend")
+            raise ValueError(
+                "Choose sqlite, supply HAULOWL_POSTGRES_DSN for postgres, or supply HAULOWL_MONGODB_URI for mongodb/hybrid"
+            )
+    elif isinstance(incidents, HybridIncidentStore):
+        coordinator = incidents.coordinator
+        own_mongo = False
+        if temperatures is None:
+            temperatures = HybridTemperatureStore(coordinator, sync_on_write=incidents.sync_on_write)
     if temperatures is None:
         dsn = os.getenv("HAULOWL_TIMESCALEDB_DSN")
         temperatures = TimescaleTemperatureStore(dsn) if dsn else MemoryTemperatureStore()
@@ -123,12 +173,21 @@ def create_app(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if own_incidents and isinstance(incidents, SQLiteIncidentStore):
+            if own_incidents and isinstance(incidents, (SQLiteIncidentStore, HybridIncidentStore)):
                 await asyncio.to_thread(incidents.close)
+            if coordinator is not None:
+                if own_incidents:
+                    await asyncio.to_thread(coordinator.outbox.close)
+                if own_mongo:
+                    await asyncio.to_thread(coordinator.manager.close)
 
     app = FastAPI(title="HaulOwl Phase 1", lifespan=lifespan)
     app.state.bus = bus
     app.state.incidents = incidents
+    if coordinator is not None:
+        app.state.hybrid_coordinator = coordinator
+        app.state.mongo_manager = coordinator.manager
+        app.state.sync_worker = coordinator.worker
     app.state.monitoring = monitoring
     app.state.ingestion = ingestion
     app.state.temperatures = temperatures

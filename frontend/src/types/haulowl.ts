@@ -573,3 +573,32 @@ export interface AuditLogsResponse {
     entry: Record<string, unknown>;
   }[];
 }
+
+export interface StorageSyncStatus {
+  storage_backend: string;
+  hybrid_sync_enabled: boolean;
+  atlas_connected: boolean;
+  atlas_database: string | null;
+  atlas_latency_ms: number | null;
+  sqlite_status: string;
+  pending_count: number;
+  failed_count: number;
+  synced_count: number;
+  conflict_count: number;
+  last_successful_sync: string | null;
+  recent_errors: {
+    event_id: string;
+    entity_type: string;
+    entity_id: string;
+    attempts: number;
+    last_error: string;
+    next_retry_at: string;
+  }[];
+  recent_conflicts: {
+    conflict_id: string;
+    entity_type: string;
+    entity_id: string;
+    resolution: string;
+    detected_at: string;
+  }[];
+}

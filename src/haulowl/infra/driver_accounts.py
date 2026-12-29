@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from haulowl.infra.incident_store import SQLiteIncidentStore
 from haulowl.infra.postgres_incident_store import PostgresIncidentStore
@@ -19,7 +20,23 @@ def token_hash(token):
 
 class DriverAccounts:
     def __init__(self, incidents):
-        self.database = incidents if isinstance(incidents, (SQLiteIncidentStore, PostgresIncidentStore)) else SQLiteIncidentStore()
+        from haulowl.infra.hybrid_store import HybridIncidentStore
+        from haulowl.infra.mongodb_incident_store import MongoIncidentStore
+        from haulowl.infra.mongodb_stores import MongoAccountStore
+
+        self.hybrid = incidents if isinstance(incidents, HybridIncidentStore) else None
+        self.mongo = None
+        if isinstance(incidents, MongoIncidentStore):
+            self.mongo = MongoAccountStore(incidents.manager)
+            self.database = SQLiteIncidentStore()
+        elif self.hybrid is not None:
+            self.mongo = self.hybrid.coordinator.cloud_accounts
+            self.database = self.hybrid.local
+        elif isinstance(incidents, (SQLiteIncidentStore, PostgresIncidentStore)):
+            self.database = incidents
+        else:
+            self.database = SQLiteIncidentStore()
+        self.mongo_only = isinstance(incidents, MongoIncidentStore)
         self.postgres = isinstance(self.database, PostgresIncidentStore)
         self.initialized = False
 
@@ -63,64 +80,184 @@ class DriverAccounts:
         return value
 
     def register(self, username, name, password, token, vehicle_id=None):
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.register_driver(username, name, password, token, vehicle_id)
         salt = secrets.token_hex(16)
-        return self.execute(
+        hashed = password_hash(password, salt)
+        sess_hash = token_hash(token)
+        inserted = self.execute(
             """INSERT INTO driver_accounts (username, name, salt, password_hash, session_hash, vehicle_id)
                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (username) DO NOTHING""",
-            (username, name, salt, password_hash(password, salt), token_hash(token), vehicle_id),
+            (username, name, salt, hashed, sess_hash, vehicle_id),
         )
+        if inserted and self.hybrid is not None:
+            self.hybrid.outbox.enqueue(
+                entity_type="driver_account",
+                entity_id=username,
+                operation="register",
+                payload={
+                    "username": username,
+                    "doc": {
+                        "account_type": "driver",
+                        "role": "",
+                        "username": username,
+                        "name": name,
+                        "salt": salt,
+                        "password_hash": hashed,
+                        "session_hash": sess_hash,
+                        "vehicle_id": vehicle_id,
+                        "offer_json": None,
+                        "updated_at": datetime.now(timezone.utc),
+                    },
+                },
+            )
+            self.hybrid.coordinator.try_sync_fast_path()
+        return inserted
 
     def credentials(self, username):
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.driver_credentials(username)
         rows = self.execute(
             "SELECT salt, password_hash FROM driver_accounts WHERE username = ?", (username,), rows=True,
         )
-        return rows[0] if rows else None
+        if rows:
+            return rows[0]
+        if self.hybrid is not None and self.mongo is not None:
+            try:
+                return self.mongo.driver_credentials(username)
+            except Exception:
+                return None
+        return None
 
     def set_session(self, username, token):
-        self.execute("UPDATE driver_accounts SET session_hash = ? WHERE username = ?", (token_hash(token), username))
+        if self.mongo_only and self.mongo is not None:
+            self.mongo.set_driver_session(username, token)
+            return
+        sess_hash = token_hash(token)
+        self.execute("UPDATE driver_accounts SET session_hash = ? WHERE username = ?", (sess_hash, username))
+        if self.hybrid is not None:
+            self.hybrid.outbox.enqueue(
+                entity_type="driver_account",
+                entity_id=username,
+                operation="set_session",
+                payload={"username": username, "session_hash": sess_hash},
+            )
+            self.hybrid.coordinator.try_sync_fast_path()
 
     def revoke_session(self, token):
-        self.execute("UPDATE driver_accounts SET session_hash = NULL WHERE session_hash = ?", (token_hash(token),))
+        if self.mongo_only and self.mongo is not None:
+            self.mongo.revoke_driver_session(token)
+            return
+        sess_hash = token_hash(token)
+        self.execute("UPDATE driver_accounts SET session_hash = NULL WHERE session_hash = ?", (sess_hash,))
+        if self.hybrid is not None:
+            self.hybrid.outbox.enqueue(
+                entity_type="driver_account",
+                entity_id=sess_hash,
+                operation="revoke_session",
+                payload={"session_hash": sess_hash},
+            )
+            self.hybrid.coordinator.try_sync_fast_path()
 
     def find(self, *, username=None, token=None):
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.find_driver(username=username, token=token)
         if username is not None:
             rows = self.execute("SELECT username, name, vehicle_id, offer_json FROM driver_accounts WHERE username = ?", (username,), rows=True)
         else:
             rows = self.execute("SELECT username, name, vehicle_id, offer_json FROM driver_accounts WHERE session_hash = ?", (token_hash(token),), rows=True)
-        return self.decode(rows[0]) if rows else None
+        if rows:
+            return self.decode(rows[0])
+        if self.hybrid is not None and self.mongo is not None:
+            try:
+                return self.mongo.find_driver(username=username, token=token)
+            except Exception:
+                return None
+        return None
 
     def find_by_vehicle(self, vehicle_id: str):
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.find_driver_by_vehicle(vehicle_id)
         rows = self.execute(
             "SELECT username, name, vehicle_id, offer_json FROM driver_accounts WHERE UPPER(vehicle_id) = UPPER(?) ORDER BY username LIMIT 1",
             (vehicle_id.strip(),),
             rows=True,
         )
-        return self.decode(rows[0]) if rows else None
+        if rows:
+            return self.decode(rows[0])
+        if self.hybrid is not None and self.mongo is not None:
+            try:
+                return self.mongo.find_driver_by_vehicle(vehicle_id)
+            except Exception:
+                return None
+        return None
 
     def list(self):
-        return [self.decode(row) for row in self.execute(
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.list_drivers()
+        local_list = [self.decode(row) for row in self.execute(
             "SELECT username, name, vehicle_id, offer_json FROM driver_accounts ORDER BY name, username", rows=True,
         )]
+        if local_list:
+            return local_list
+        if self.hybrid is not None and self.mongo is not None:
+            try:
+                return self.mongo.list_drivers()
+            except Exception:
+                return local_list
+        return local_list
 
     def update_offer(self, username, previous, offer):
-        return self.execute(
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.update_driver_offer(username, previous, offer)
+        encoded = json.dumps(offer, sort_keys=True)
+        updated = self.execute(
             """UPDATE driver_accounts SET offer_json = ? WHERE username = ?
                AND (offer_json = ? OR (offer_json IS NULL AND CAST(? AS TEXT) IS NULL))""",
-            (json.dumps(offer, sort_keys=True), username, previous, previous),
+            (encoded, username, previous, previous),
         )
+        if updated and self.hybrid is not None:
+            self.hybrid.outbox.enqueue(
+                entity_type="driver_account",
+                entity_id=username,
+                operation="update_offer",
+                payload={"username": username, "offer_json": encoded},
+            )
+            self.hybrid.coordinator.try_sync_fast_path()
+        return updated
 
     def trip_secret(self, trip_id: str) -> str | None:
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.trip_secret(trip_id)
         rows = self.execute("SELECT secret FROM driver_trip_access WHERE trip_id = ?", (trip_id,), rows=True)
-        return rows[0]["secret"] if rows else None
+        if rows:
+            return rows[0]["secret"]
+        if self.hybrid is not None and self.mongo is not None:
+            try:
+                return self.mongo.trip_secret(trip_id)
+            except Exception:
+                return None
+        return None
 
     def ensure_trip_secret(self, trip_id: str) -> str:
-        self.execute(
+        if self.mongo_only and self.mongo is not None:
+            return self.mongo.ensure_trip_secret(trip_id)
+        generated = secrets.token_hex(32)
+        inserted = self.execute(
             "INSERT INTO driver_trip_access (trip_id, secret) VALUES (?, ?) ON CONFLICT (trip_id) DO NOTHING",
-            (trip_id, secrets.token_hex(32)),
+            (trip_id, generated),
         )
         secret = self.trip_secret(trip_id)
         if secret is None:
             raise RuntimeError("Trip access secret could not be stored")
+        if inserted and self.hybrid is not None:
+            self.hybrid.outbox.enqueue(
+                entity_type="trip_secret",
+                entity_id=trip_id,
+                operation="upsert",
+                payload={"trip_id": trip_id, "secret": secret},
+            )
+            self.hybrid.coordinator.try_sync_fast_path()
         return secret
 
     @staticmethod

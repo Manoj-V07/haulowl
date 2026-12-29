@@ -1,11 +1,13 @@
 """Production-hardening entry point for the combined nine-agent runtime."""
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, Header, HTTPException, Request
 
+from haulowl.infra.hybrid_store import HybridJournal
 from haulowl.phase1.monitor import utcnow
 from haulowl.phase2.booking import LocalBookingGateway, WebhookBookingGateway
 from haulowl.phase4.api import create_app as create_navigation_app
@@ -15,6 +17,8 @@ from .edge import CachedNavigation, TelemetryBatch
 from .journal import Journal
 from .observability import AuditedEventBus, TelemetryObserver
 from .resilience import CircuitBreaker, DurableBookingGateway, GuardedInventory, GuardedNavigation, GuardedSafetySource
+
+log = logging.getLogger(__name__)
 
 
 def request_operation(path):
@@ -60,6 +64,12 @@ def create_app(
         source = GuardedSafetySource(source, circuit_factory())
     app = create_navigation_app(clock=clock, bus=bus, gateway=gateway, safety_source=source, **phase4)
     app.title = "HaulOwl Fleet Operations"
+    coordinator = getattr(app.state, "hybrid_coordinator", None)
+    if close_journal and coordinator is not None:
+        journal = HybridJournal(journal, coordinator, sync_on_write=False)
+        observer.journal = journal
+        if isinstance(gateway, DurableBookingGateway):
+            gateway.journal = journal
     app.state.journal, app.state.observer = journal, observer
     app.state.safety_source = source
     fuel = app.state.driver_stops.fuel
@@ -77,13 +87,30 @@ def create_app(
 
     previous_lifespan = app.router.lifespan_context
 
+    sync_enabled = os.getenv("HAULOWL_SYNC_ENABLED", "1") == "1"
+    sync_interval = max(1.0, float(os.getenv("HAULOWL_SYNC_INTERVAL_SECONDS", "15")))
+
+    async def periodic_sync():
+        while True:
+            try:
+                await coordinator.worker.sync_pending_async()
+            except Exception:
+                log.warning("hybrid_periodic_sync_failed", exc_info=True)
+            await asyncio.sleep(sync_interval)
+
     @asynccontextmanager
     async def lifespan(_):
+        sync_task = None
         try:
             with observer.activate():
                 async with previous_lifespan(app):
+                    if coordinator is not None and sync_enabled:
+                        sync_task = asyncio.create_task(periodic_sync())
                     yield
         finally:
+            if sync_task is not None:
+                sync_task.cancel()
+                await asyncio.gather(sync_task, return_exceptions=True)
             if close_source and source is not None:
                 await source.close()
             if close_observer:

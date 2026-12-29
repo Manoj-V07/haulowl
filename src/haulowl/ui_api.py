@@ -698,6 +698,8 @@ def register_ui_routes(app) -> None:
     @router.get("/api/auth/config")
     async def auth_config():
         driver_tokens = getattr(app.state, "driver_tokens", {}) or {}
+        has_hybrid = hasattr(app.state, "hybrid_coordinator")
+        default_backend = "mongodb" if has_hybrid else ("postgres" if os.getenv("HAULOWL_POSTGRES_DSN") else "sqlite")
         return {
             "dispatcher_configured": bool(app.state.dispatcher_token or "dispatcher" in staff.credentials),
             "fleet_ingest_token_required": bool(app.state.fleet_ingest_token or "fleet_operator" in staff.credentials),
@@ -706,7 +708,8 @@ def register_ui_routes(app) -> None:
             "speech_available": getattr(app.state, "stop_synthesizer", None) is not None,
             "booking_gateway_configured": getattr(app.state.recovery.saga, "gateway", None) is not None,
             "journal_enabled": hasattr(app.state, "journal"),
-            "storage_backend": os.getenv("HAULOWL_STORAGE_BACKEND", "sqlite"),
+            "storage_backend": os.getenv("HAULOWL_STORAGE_BACKEND", default_backend),
+            "hybrid_sync_enabled": has_hybrid,
         }
 
     @router.post("/api/auth/register", status_code=201)
@@ -1375,6 +1378,68 @@ def register_ui_routes(app) -> None:
             "stop": app.state.stop_policy.model_dump(mode="json") if hasattr(app.state, "stop_policy") else {},
             "navigation": app.state.navigation_policy.model_dump(mode="json") if hasattr(app.state, "navigation_policy") else {},
         }
+
+    def _build_storage_status(check_atlas: bool = False) -> dict[str, Any]:
+        coordinator = getattr(app.state, "hybrid_coordinator", None)
+        backend_default = "mongodb" if coordinator is not None else (
+            "postgres" if os.getenv("HAULOWL_POSTGRES_DSN") else "sqlite"
+        )
+        backend = os.getenv("HAULOWL_STORAGE_BACKEND", backend_default)
+        if coordinator is None:
+            return {
+                "storage_backend": backend,
+                "hybrid_sync_enabled": False,
+                "atlas_connected": False,
+                "atlas_database": None,
+                "atlas_latency_ms": None,
+                "sqlite_status": "ok" if backend == "sqlite" else "unused",
+                "pending_count": 0,
+                "failed_count": 0,
+                "synced_count": 0,
+                "conflict_count": 0,
+                "last_successful_sync": None,
+                "recent_errors": [],
+                "recent_conflicts": [],
+            }
+        status = coordinator.worker.status(check_atlas=check_atlas)
+        health = status.get("atlas_health") or {}
+        return {
+            "storage_backend": backend,
+            "hybrid_sync_enabled": True,
+            "atlas_connected": status["atlas_connected"],
+            "atlas_database": health.get("database") or coordinator.manager.config.database,
+            "atlas_latency_ms": health.get("latency_ms"),
+            "sqlite_status": status["sqlite_status"],
+            "pending_count": status["pending_count"],
+            "failed_count": status["failed_count"],
+            "synced_count": status["synced_count"],
+            "conflict_count": status["conflict_count"],
+            "last_successful_sync": status["last_successful_sync"],
+            "recent_errors": status["recent_errors"],
+            "recent_conflicts": status["recent_conflicts"],
+        }
+
+    @router.get("/api/dispatcher/storage-status", dependencies=[Depends(require_dispatcher)])
+    async def dispatcher_storage_status(check_atlas: bool = Query(default=True)):
+        return await asyncio.to_thread(_build_storage_status, check_atlas)
+
+    @router.post("/api/dispatcher/sync", dependencies=[Depends(require_dispatcher)])
+    async def dispatcher_trigger_sync():
+        coordinator = getattr(app.state, "hybrid_coordinator", None)
+        if coordinator is None:
+            return {
+                "sync_result": {"synced": 0, "failed": 0, "skipped_duplicates": 0, "conflicts": 0},
+                "status": await asyncio.to_thread(_build_storage_status, False),
+            }
+        totals = {"synced": 0, "failed": 0, "skipped_duplicates": 0, "conflicts": 0}
+        for _ in range(50):
+            step = await coordinator.worker.sync_pending_async()
+            for key in totals:
+                totals[key] += int(step.get(key, 0))
+            if step.get("failed", 0) > 0 or (step.get("synced", 0) == 0 and step.get("skipped_duplicates", 0) == 0):
+                break
+        status = await asyncio.to_thread(_build_storage_status, False)
+        return {"sync_result": totals, "status": status}
 
     @router.get("/api/driver/{vehicle_id}/overview", dependencies=[Depends(app.state.driver_access)])
     async def driver_overview(vehicle_id: str):

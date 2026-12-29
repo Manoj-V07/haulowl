@@ -11,7 +11,10 @@ from anyio import CancelScope
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
+from haulowl.infra.hybrid_store import HybridIncidentStore, HybridResourceLockManager
 from haulowl.infra.lock_manager import SQLiteResourceLockManager
+from haulowl.infra.mongodb_incident_store import MongoIncidentStore
+from haulowl.infra.mongodb_lock_manager import MongoResourceLockManager
 from haulowl.infra.postgres_incident_store import PostgresIncidentStore
 from haulowl.infra.postgres_lock_manager import PostgresResourceLockManager
 from haulowl.phase1.api import create_app as create_monitoring_app
@@ -22,7 +25,7 @@ from .discovery import CorridorRouting, MemoryRegistry, PostGISRegistry, Resourc
 from .models import ProviderUpdate
 from .planning import AlternativeLogisticsAgent
 from .saga import RecoveryConflict, RescueCoordinationAgent
-from .seed import corridor_providers
+from .seed import corridor_providers, seed_postgis
 from .service import RecoveryService
 
 log = logging.getLogger(__name__)
@@ -55,15 +58,24 @@ def create_app(
     app.title = "HaulOwl Loop A Recovery"
     incidents = app.state.incidents
     if isinstance(incidents, PostgresIncidentStore):
-        registry = registry if registry is not None else PostGISRegistry(incidents.dsn)
+        if registry is None:
+            seed_postgis(incidents.dsn)
+            registry = PostGISRegistry(incidents.dsn)
     elif registry is None:
         registry = MemoryRegistry(corridor_providers())
     own_locks = locks is None
     if locks is None:
-        locks = (
-            PostgresResourceLockManager(incidents.dsn) if isinstance(incidents, PostgresIncidentStore)
-            else SQLiteResourceLockManager(os.getenv("HAULOWL_RESCUE_LOCK_PATH", "haulowl-rescue-locks.db"))
-        )
+        if isinstance(incidents, PostgresIncidentStore):
+            locks = PostgresResourceLockManager(incidents.dsn)
+        elif isinstance(incidents, HybridIncidentStore):
+            locks = HybridResourceLockManager(
+                SQLiteResourceLockManager(os.getenv("HAULOWL_RESCUE_LOCK_PATH", "haulowl-rescue-locks.db")),
+                incidents.coordinator,
+            )
+        elif isinstance(incidents, MongoIncidentStore):
+            locks = MongoResourceLockManager(incidents.manager)
+        else:
+            locks = SQLiteResourceLockManager(os.getenv("HAULOWL_RESCUE_LOCK_PATH", "haulowl-rescue-locks.db"))
     if gateway is None and (url := os.getenv("HAULOWL_BOOKING_GATEWAY_URL")):
         gateway = WebhookBookingGateway(url, os.getenv("HAULOWL_BOOKING_GATEWAY_TOKEN", ""))
     elif gateway is None and (
@@ -141,7 +153,7 @@ def create_app(
                 async with running():
                     yield
         finally:
-            if own_locks and isinstance(locks, SQLiteResourceLockManager):
+            if own_locks and isinstance(locks, (SQLiteResourceLockManager, HybridResourceLockManager)):
                 await asyncio.to_thread(locks.close)
 
     app.router.lifespan_context = lifespan

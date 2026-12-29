@@ -1,0 +1,38 @@
+# The Expo app has its own package.json and lockfile in mobile/.
+# Keep the backend, web dashboard, and local data out of the build archive.
+/*
+!/mobile
+
+# Expo dependencies and generated output.
+node_modules
+.expo
+dist
+web-build
+build
+expo-env.d.ts
+*.tsbuildinfo
+/mobile/ios
+/mobile/android
+.kotlin
+*.orig.*
+
+# Local configuration, signing files, and temporary data.
+.env*
+/mobile/credentials.json
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.pem
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+.claude
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
