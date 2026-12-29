@@ -34,7 +34,7 @@ import type { RecoveryOption, RescueExecution } from '@/types/haulowl';
 
 export function RecoveryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { token } = useAuthStore();
+  const { token, role } = useAuthStore();
   const queryClient = useQueryClient();
 
   const [selectedIncidentId, setSelectedIncidentId] = useState<string>(
@@ -84,6 +84,13 @@ export function RecoveryPage() {
     };
     return () => ws.close();
   }, [selectedIncidentId, token, queryClient]);
+
+  const transfers = useQuery({
+    queryKey: ['transfer-helpers', selectedIncidentId],
+    queryFn: () => api.getTransfer(selectedIncidentId),
+    enabled: Boolean(selectedIncidentId) && role === 'dispatcher',
+    refetchInterval: 5000,
+  });
 
   const detail = detailQuery.data;
   const bookingConfigured = overviewQuery.data?.capabilities.booking_gateway_configured ?? false;
@@ -173,6 +180,43 @@ export function RecoveryPage() {
 
   return (
     <div className="space-y-4">
+      {transfers.data && (
+        <section className="space-y-2 rounded-lg border border-[#202C39] p-4">
+          <h2 className="font-semibold">Shared transfer request</h2>
+          {transfers.data.notes.map((note, index) => <p key={index}>{note}</p>)}
+          <form key={selectedIncidentId} className="flex gap-2" onSubmit={async event => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const message = String(new FormData(form).get('message') ?? '').trim();
+            if (!message) return;
+            try {
+              await api.shareTransferNote(selectedIncidentId, message);
+              form.reset();
+              void transfers.refetch();
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : 'Unable to share note');
+            }
+          }}>
+            <input name="message" required maxLength={500} className="rounded bg-slate-800 px-2" aria-label="Message other dispatchers" placeholder="Message other dispatchers" />
+            <button type="submit">Share note</button>
+          </form>
+          {transfers.data.assignment ? (
+            <p>{transfers.data.assignment.name} ? {transfers.data.assignment.vehicle_id} ? {transfers.data.assignment.status}</p>
+          ) : transfers.data.helpers.length === 0 ? <p>No idle drivers within 50 km.</p> :
+            transfers.data.helpers.map(helper => (
+              <button key={helper.username} className="block text-cyan-400" onClick={async () => {
+                try {
+                  await api.dispatchTransfer(selectedIncidentId, helper.username);
+                  toast.success('Pickup offer sent');
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : 'Unable to send pickup offer');
+                } finally {
+                  void transfers.refetch();
+                }
+              }}>Offer pickup to {helper.name} ? {helper.vehicle_id} ? {helper.distance_km} km</button>
+            ))}
+        </section>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-[#F1F5F9]">

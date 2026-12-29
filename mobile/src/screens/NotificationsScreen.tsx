@@ -12,6 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { TripOfferDeclineModal } from '../components/TripOfferDeclineModal';
 import { useDriver } from '../context/DriverContext';
 import { formatRelativeTime, formatShortTime } from '../lib/geo';
+import { driverApi } from '../lib/api';
 import { COLORS } from '../theme';
 
 export function NotificationsScreen({
@@ -67,6 +68,29 @@ export function NotificationsScreen({
         <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.cyan} />
       }
     >
+      {overview?.transfer_helpers?.map(helper => (
+        <View key={helper.incident_id} style={styles.card}>
+          <Text style={styles.sectionTitle}>Your transfer pickup</Text>
+          <Text style={styles.offerMeta}>{helper.name} ? {helper.vehicle_id} ? {helper.status}</Text>
+        </View>
+      ))}
+      {accountSession && accountData?.nearby_transfers?.map(item => (
+        <View style={styles.card} key={item.incident_id}>
+          <Text style={styles.sectionTitle}>Transfer pickup requested</Text>
+          <Text style={styles.offerMeta}>{item.vehicle_id} ? {item.distance_km} km away</Text>
+          <Pressable accessibilityRole="button" disabled={busy} style={styles.acceptBtn} onPress={async () => {
+            setBusy(true);
+            try {
+              await driverApi.volunteerTransfer(accountSession, item.incident_id);
+              await refreshAccount();
+            } catch (err) {
+              notify('error', err instanceof Error ? err.message : 'Unable to volunteer');
+            } finally {
+              setBusy(false);
+            }
+          }}><Text style={styles.acceptText}>Volunteer for pickup</Text></Pressable>
+        </View>
+      ))}
       {/* Dispatcher Trip Offer */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>

@@ -919,3 +919,49 @@ def test_start_trip_moves_along_path_and_driver_or_dispatcher_can_cancel(monkeyp
         disp_cancel = client.post("/api/dispatcher/vehicles/TN-22-CD-1111/trip/cancel", headers=dispatcher, json={"reason": "Customer cancelled"})
         assert disp_cancel.status_code == 200, disp_cancel.text
         assert disp_cancel.json()["cancelled"] is True
+
+
+def test_nearby_transfer_is_shared_and_only_one_pickup_can_be_offered():
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from haulowl.phase1.monitor import VehicleState
+    from haulowl.schemas.events import GeoLocation
+    from haulowl.schemas.incident import IncidentDomain
+
+    app = make_test_app()
+    staff = {"Authorization": "Bearer disp-secret"}
+    with TestClient(app) as client:
+        now = datetime.now(timezone.utc)
+        incident, _ = app.state.incidents.open_or_correlate_incident(
+            vehicle_id="TN-57-DV-1042", incident_domain=IncidentDomain.MECHANICAL_BREAKDOWN,
+            summary="Transfer requested", latitude=10, longitude=78, timestamp=now,
+        )
+        key = incident.incident_id
+        app.state.recovery.plans[key] = SimpleNamespace(recommendation=SimpleNamespace(workflow_type="TOW_AND_TRANSFER"))
+        helpers = []
+        for index, latitude in enumerate([10.01, 10.02, 12]):
+            username = f"helper{index}"
+            vid = f"TN-58-EV-220{index}"
+            registered = client.post("/api/auth/drivers/register", json={
+                "name": username, "username": username, "vehicle_id": vid, "password": "driver-password",
+            })
+            headers = {"Authorization": "Bearer " + registered.json()["token"]}
+            helpers.append(headers)
+            account = client.get("/api/driver-account", headers=headers).json()
+            app.state.monitoring.vehicles[account["vehicle_id"]] = VehicleState(
+                profile_id="test", gps=(now, GeoLocation(latitude=latitude, longitude=78)),
+            )
+
+        board_url = f"/api/dispatcher/transfers/{key}"
+        board = client.get(board_url, headers=staff).json()
+        assert [row["username"] for row in board["helpers"]] == ["helper0", "helper1"]
+        assert client.get("/api/driver-account", headers=helpers[0]).json()["nearby_transfers"][0]["incident_id"] == key
+        assert client.post(f"/api/dispatcher/transfer-notes/{key}", headers=staff, json={"message": "Use gate 2"}).is_success
+        assert client.get(board_url, headers=staff).json()["notes"] == ["Use gate 2"]
+        with ThreadPoolExecutor() as pool:
+            volunteer = pool.submit(client.post, f"/api/driver-account/transfers/{key}", headers=helpers[0])
+            nominated = pool.submit(client.post, board_url + "/helper1", headers=staff)
+            assert sorted([volunteer.result().status_code, nominated.result().status_code]) == [200, 409]
+        assert client.get(board_url, headers=staff).json()["assignment"]["status"] == "PENDING"

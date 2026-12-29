@@ -100,6 +100,7 @@ export type DriverAccount = {
     created_at?: string | null;
     status: 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'CANCELLED';
   } | null;
+  nearby_transfers?: { incident_id: string; vehicle_id: string; distance_km: number }[];
   trip_history?: DriverTrip[];
   notifications?: DriverNotification[];
 };
@@ -124,6 +125,9 @@ export const driverApi = {
 
   getAccount: ({ baseUrl, token }: DriverAccountSession) =>
     request<DriverAccount>(baseUrl, '/api/driver-account', {}, token),
+
+  volunteerTransfer: ({ baseUrl, token }: DriverAccountSession, incidentId: string) =>
+    request(baseUrl, `/api/driver-account/transfers/${encodeURIComponent(incidentId)}`, { method: 'POST' }, token),
 
   logoutAccount: ({ baseUrl, token }: DriverAccountSession) =>
     request(baseUrl, '/api/auth/drivers/logout', { method: 'POST' }, token),

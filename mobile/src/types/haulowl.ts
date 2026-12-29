@@ -273,6 +273,7 @@ export interface CorridorPOI {
 }
 
 export interface DriverOverview {
+  transfer_helpers?: { incident_id: string; name: string; vehicle_id: string; status: string }[];
   profile: VehicleShipmentProfile;
   policy: ResolvedProfilePolicy;
   simulated: boolean;

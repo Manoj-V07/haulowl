@@ -129,6 +129,15 @@ export const api = {
     const qs = q.toString();
     return request<IncidentListItem[]>(`/api/dispatcher/incidents${qs ? `?${qs}` : ''}`);
   },
+  shareTransferNote: (id: string, message: string) => request(`/api/dispatcher/transfer-notes/${encodeURIComponent(id)}`, {
+    method: 'POST', body: JSON.stringify({ message }),
+  }),
+  getTransfer: (id: string) => request<{
+    notes: string[];
+    helpers: { username: string; name: string; vehicle_id: string; distance_km: number }[];
+    assignment: { name: string; vehicle_id: string; status: string } | null;
+  } | null>(`/api/dispatcher/transfers/${encodeURIComponent(id)}`),
+  dispatchTransfer: (id: string, username: string) => request(`/api/dispatcher/transfers/${encodeURIComponent(id)}/${encodeURIComponent(username)}`, { method: 'POST' }),
   getIncidentDetail: (incidentId: string) =>
     request<IncidentDetailResponse>(`/api/dispatcher/incidents/${encodeURIComponent(incidentId)}`),
   reportTripIssue: (vehicleId: string, text: string, reported_domain: IncidentDomain) =>

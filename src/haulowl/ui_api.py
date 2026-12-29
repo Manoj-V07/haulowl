@@ -33,6 +33,7 @@ from haulowl.phase4.routing import active_polyline, bearing
 from haulowl.phase4.safety import MemorySafetyFeed, PostGISSafetyFeed
 from haulowl.policy.profile_policy import ProfilePolicy
 from haulowl.routing_roads import snap_waypoints_to_road
+from haulowl.phase2.discovery import distance_km
 from haulowl.schemas.events import DomainEvent, GeoLocation, TelemetryTick
 from haulowl.schemas.incident import IncidentDomain, IncidentStatus
 from haulowl.simulators.telemetry_simulator import TelemetrySimulator
@@ -202,6 +203,10 @@ class DriverAccountLogin(BaseModel):
 class DriverRegistration(DriverAccountLogin):
     name: str = Field(min_length=1, max_length=100, pattern=r"\S")
     vehicle_id: str | None = Field(default=None, max_length=64)
+
+
+class TransferNote(BaseModel):
+    message: str = Field(min_length=1, max_length=500, pattern=r"\S")
 
 
 class TripOfferDecision(BaseModel):
@@ -588,6 +593,106 @@ def register_ui_routes(app) -> None:
     async def list_driver_accounts():
         return [public_account(account) for account in await asyncio.to_thread(accounts.list)]
 
+    async def transfer_board(incident, drivers):
+        plan = app.state.recovery.plans.get(incident.incident_id)
+        execution = await app.state.recovery.saga.get(incident.incident_id)
+        selected = execution or (plan and plan.recommendation)
+        if (incident.status == "CLOSED" or not selected or selected.workflow_type != "TOW_AND_TRANSFER"
+                or incident.latitude is None or incident.longitude is None):
+            return None
+        board = {"incident_id": incident.incident_id, "vehicle_id": incident.vehicle_id,
+                 "helpers": [], "assignment": None,
+                 "notes": [event.payload["message"] for event in app.state.bus.published_events
+                           if event.event_type == "TransferCoordinationNote" and event.incident_id == incident.incident_id][-20:]}
+        reserved = set()
+        for driver in drivers:
+            offer = driver["offer"]
+            if not offer:
+                continue
+            if offer["status"] in ("PENDING", "ACCEPTED") and offer.get("transfer_incident") == incident.incident_id:
+                board["assignment"] = {"name": driver["name"], "vehicle_id": offer["vehicle_id"], "status": offer["status"]}
+                return board
+            if offer["status"] == "PENDING":
+                reserved.add(offer["vehicle_id"])
+        for driver in drivers:
+            vid = driver.get("vehicle_id")
+            if not vid or vid == incident.vehicle_id or vid in reserved:
+                continue
+            state = app.state.monitoring.vehicles.get(vid)
+            if not state or not state.gps or utcnow() - state.gps[0] > timedelta(minutes=30):
+                continue
+            gps = state.gps[1]
+            km = distance_km(incident.latitude, incident.longitude, gps.latitude, gps.longitude)
+            if km > 50 or await _get_active_trip(vid):
+                continue
+            offer = driver["offer"]
+            if offer and (offer["status"] == "PENDING" or
+                          (offer["status"] == "ACCEPTED" and await _get_active_trip(offer["vehicle_id"]))):
+                continue
+            board["helpers"].append({"username": driver["username"], "name": driver["name"],
+                                     "vehicle_id": vid, "distance_km": round(km, 1)})
+        board["helpers"].sort(key=lambda helper: helper["distance_km"])
+        return board
+
+    async def current_transfer(incident_id):
+        incident = await asyncio.to_thread(app.state.incidents.get_incident, incident_id)
+        if not incident:
+            raise HTTPException(404, "Incident was not found")
+        drivers = await asyncio.to_thread(accounts.list)
+        return incident, drivers, await transfer_board(incident, drivers)
+
+    @router.get("/api/dispatcher/transfers/{incident_id}", dependencies=[Depends(require_dispatcher)])
+    async def dispatcher_transfer(incident_id: str):
+        _, _, board = await current_transfer(incident_id)
+        return board
+
+    @router.post("/api/dispatcher/transfer-notes/{incident_id}", dependencies=[Depends(require_dispatcher)])
+    async def share_transfer_note(incident_id: str, body: TransferNote):
+        incident, _, board = await current_transfer(incident_id)
+        if not board:
+            raise HTTPException(409, "The transfer request is no longer open")
+        await app.state.bus.publish(DomainEvent(
+            event_id=str(uuid4()), event_type="TransferCoordinationNote", incident_id=incident_id,
+            vehicle_id=incident.vehicle_id, emitted_at=utcnow(), payload={"message": body.message.strip()},
+        ))
+        return {"shared": True}
+
+    async def offer_transfer(incident_id, username):
+        async with dispatch_lock:
+            incident, drivers, board = await current_transfer(incident_id)
+            helper = next((item for item in (board or {}).get("helpers", []) if item["username"] == username), None)
+            if not helper:
+                raise HTTPException(409, "This transfer or helper is no longer available")
+            driver = next(item for item in drivers if item["username"] == username)
+            vid = helper["vehicle_id"]
+            pickup = GeoLocation(latitude=incident.latitude, longitude=incident.longitude)
+            trip = await _get_active_trip(incident.vehicle_id)
+            session = app.state.driver_stops.sessions.get(incident.vehicle_id)
+            onward = session.route if trip and session and session.route.route_id == trip["route_id"] else None
+            route = DispatcherRouteAssignRequest(
+                route_id=f"TRANSFER-{uuid4().hex[:10]}", driver_username=username,
+                origin=app.state.monitoring.vehicles[vid].gps[1],
+                destination=onward.polyline[-1] if onward else pickup,
+                waypoints=[pickup] if onward else [],
+                origin_label=vid, destination_label=trip.get("destination_label") if onward else f"Pickup at {incident.vehicle_id}",
+                driver_notes=f"Meet the driver of {incident.vehicle_id} for transfer assistance ({incident_id}).",
+            )
+            offer = {"trip_id": f"TRIP-{uuid4().hex[:10].upper()}", "vehicle_id": vid,
+                     "origin_label": route.origin_label, "destination_label": route.destination_label,
+                     "driver_notes": route.driver_notes, "driver_username": username, "transfer_incident": incident_id,
+                     "created_at": utcnow().isoformat(), "status": "PENDING", "route_request": route.model_dump(mode="json")}
+            if not await asyncio.to_thread(accounts.update_offer, username, driver["offer_json"], offer):
+                raise HTTPException(409, "Driver availability changed")
+            return {"trip_id": offer["trip_id"]}
+
+    @router.post("/api/dispatcher/transfers/{incident_id}/{username}", dependencies=[Depends(require_dispatcher)])
+    async def dispatch_transfer(incident_id: str, username: str):
+        return await offer_transfer(incident_id, username)
+
+    @router.post("/api/driver-account/transfers/{incident_id}")
+    async def volunteer_transfer(incident_id: str, account=Depends(require_account)):
+        return await offer_transfer(incident_id, account["username"])
+
     @router.get("/api/driver-account")
     async def driver_account(account=Depends(require_account)):
         data = public_account(account)
@@ -676,6 +781,18 @@ def register_ui_routes(app) -> None:
             if len(notifications) >= 25:
                 break
 
+        data["nearby_transfers"] = []
+        open_incidents = await asyncio.to_thread(app.state.incidents.list_incidents, None, False)
+        if open_incidents:
+            drivers = await asyncio.to_thread(accounts.list)
+            for incident in open_incidents:
+                board = await transfer_board(incident, drivers)
+                if not board:
+                    continue
+                for helper in board["helpers"]:
+                    if helper["username"] == username:
+                        data["nearby_transfers"].append({"incident_id": incident.incident_id,
+                            "vehicle_id": incident.vehicle_id, "distance_km": helper["distance_km"]})
         data["trip_history"] = trip_history
         data["notifications"] = notifications
         return data
@@ -1090,6 +1207,10 @@ def register_ui_routes(app) -> None:
             if not body.accepted and active and active["trip_id"] == trip_id:
                 raise HTTPException(409, "This trip has already been activated. Retry accepting the offer.")
             if body.accepted:
+                if offer.get("transfer_incident") and not (active and active["trip_id"] == trip_id):
+                    _, _, board = await current_transfer(offer["transfer_incident"])
+                    if not board or active:
+                        raise HTTPException(409, "The transfer or vehicle is no longer available")
                 if active and active["trip_id"] != trip_id and active["status"] == "IN_PROGRESS":
                     raise HTTPException(409, "This vehicle already has a trip in progress")
                 if not active or active["trip_id"] != trip_id:
@@ -1448,6 +1569,15 @@ def register_ui_routes(app) -> None:
         if profile is None:
             raise HTTPException(404, "Shipment profile was not found")
         record = await _build_vehicle_record(profile, now)
+        if record["open_incidents"]:
+            open_ids = {item["incident_id"] for item in record["open_incidents"]}
+            record["transfer_helpers"] = [
+                {"incident_id": offer["transfer_incident"], "name": driver["name"],
+                 "vehicle_id": offer["vehicle_id"], "status": offer["status"]}
+                for driver in await asyncio.to_thread(accounts.list)
+                if (offer := driver["offer"]) and offer.get("transfer_incident") in open_ids
+                and offer["status"] in ("PENDING", "ACCEPTED")
+            ]
         pois = await _list_all_pois(app)
         hazards = await _list_all_hazards(app, now)
         providers = await _list_all_providers(app)
